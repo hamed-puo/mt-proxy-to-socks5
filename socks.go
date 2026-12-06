@@ -234,7 +234,7 @@ func (r *Runner) handle(c net.Conn) {
 			fromClient.XORKeyStream(plain, init)
 			tag = append([]byte{}, plain[56:60]...)
 			if !bytes.Equal(tag, tagAbridged) && !bytes.Equal(tag, tagIntermediate) && !bytes.Equal(tag, tagPadded) {
-				r.fail("client is not a Telegram app (unknown handshake from %s)", c.RemoteAddr())
+				r.fail("client %s is not speaking Telegram MTProto (target %s): %s", c.RemoteAddr(), host, guessProto(init))
 				return
 			}
 			dc = int16(binary.LittleEndian.Uint16(plain[60:62]))
@@ -536,4 +536,18 @@ func tagName(t []byte) string {
 		return "padded"
 	}
 	return "?"
+}
+
+// guessProto names common non-MTProto traffic for the log.
+func guessProto(b []byte) string {
+	switch {
+	case len(b) >= 3 && b[0] == 0x16 && b[1] == 0x03:
+		return "HTTPS/TLS - e.g. Bot API (api.telegram.org) or a browser; only MTProto libraries (Pyrogram, Telethon, TDLib) work through this SOCKS5"
+	case bytes.HasPrefix(b, []byte("GET ")) || bytes.HasPrefix(b, []byte("POST")) || bytes.HasPrefix(b, []byte("HEAD")) ||
+		bytes.HasPrefix(b, []byte("CONN")) || bytes.HasPrefix(b, []byte("PUT ")) || bytes.HasPrefix(b, []byte("OPTI")):
+		return "plain HTTP request - only Telegram MTProto is supported"
+	case len(b) >= 2 && b[0] == 'S' && b[1] == 'S':
+		return "SSH - only Telegram MTProto is supported"
+	}
+	return "unknown protocol - only Telegram MTProto is supported"
 }
