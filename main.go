@@ -104,6 +104,8 @@ func runSelfTest(link, outIP string) int {
 		{"obfuscated+abridged DC1", true, tagAbridged, 1},
 		{"plain abridged DC2 (dc from IP)", false, tagAbridged, 2},
 		{"plain intermediate DC5 (dc from IP)", false, tagIntermediate, 5},
+		{"Telethon TcpFull DC2", false, tagFull, 2},
+		{"Telethon TcpFull DC4", false, tagFull, 4},
 	}
 	for _, c := range cases {
 		d, err := TestThroughSocks(addr, "t", "t", c.obf, c.tag, c.dc)

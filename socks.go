@@ -130,6 +130,9 @@ func (r *Runner) dialBest(tag []byte, dc int16) (io.ReadWriter, net.Conn, []byte
 			continue
 		}
 		upTag := tag
+		if bytes.Equal(tag, tagFull) {
+			upTag = tagIntermediate
+		}
 		if (sec.Mode == ModeDD || sec.Mode == ModeTLS) && !bytes.Equal(tag, tagPadded) {
 			upTag = tagPadded
 		}
@@ -213,6 +216,7 @@ func (r *Runner) handle(c net.Conn) {
 	var tag []byte
 	var dc int16
 	var client io.ReadWriter = c
+	var clientF framer
 	if first[0] == 0xef {
 		tag = tagAbridged
 	} else {
@@ -221,12 +225,20 @@ func (r *Runner) handle(c net.Conn) {
 			return
 		}
 		head := append(first, rest...)
+		next := make([]byte, 4)
 		if bytes.Equal(head, tagIntermediate) || bytes.Equal(head, tagPadded) {
 			tag = head
+		} else if _, err := io.ReadFull(c, next); err != nil {
+			return
+		} else if l := binary.LittleEndian.Uint32(head); bytes.Equal(next, []byte{0, 0, 0, 0}) && l >= 12 && l < 1<<20 {
+			// TCP full transport: first frame has seq 0 (an obfuscated init never has zeros here)
+			tag = tagFull
+			clientF = &fullFramer{r: io.MultiReader(bytes.NewReader(append(head, next...)), c), w: c}
 		} else {
 			init := make([]byte, 64)
 			copy(init, head)
-			if _, err := io.ReadFull(c, init[4:]); err != nil {
+			copy(init[4:], next)
+			if _, err := io.ReadFull(c, init[8:]); err != nil {
 				return
 			}
 			fromClient, toClient := deriveObf(init, nil)
@@ -277,16 +289,20 @@ func (r *Runner) handle(c net.Conn) {
 		go func() { io.Copy(&countW{up, &r.stats.BytesUp, &nUp}, client); setClosed("client"); done <- struct{}{} }()
 		go func() { io.Copy(&countW{client, &r.stats.BytesDn, &nDn}, up); setClosed("server"); done <- struct{}{} }()
 	} else {
+		if clientF == nil {
+			clientF = newFramer(client, tag)
+		}
+		upF := &tagFramer{rw: up, tag: upTag}
 		go func() {
 			for {
-				d, qa, err := readFrame(client, tag)
+				d, qa, err := clientF.ReadFrame()
 				if err != nil {
 					break
 				}
 				if qa {
 					continue
 				}
-				if writeFrame(up, upTag, d) != nil {
+				if upF.WriteFrame(d) != nil {
 					break
 				}
 				atomic.AddInt64(&r.stats.BytesUp, int64(len(d)))
@@ -297,15 +313,17 @@ func (r *Runner) handle(c net.Conn) {
 		}()
 		go func() {
 			for {
-				d, qa, err := readFrame(up, upTag)
+				d, qa, err := upF.ReadFrame()
 				if err != nil {
 					break
 				}
 				if qa {
 					continue
 				}
-				d = stripPadding(d)
-				if writeFrame(client, tag, d) != nil {
+				if bytes.Equal(upTag, tagPadded) {
+					d = stripPadding(d)
+				}
+				if clientF.WriteFrame(d) != nil {
 					break
 				}
 				atomic.AddInt64(&r.stats.BytesDn, int64(len(d)))
@@ -455,18 +473,18 @@ func testThroughSocks(addr, user, pass string, obfuscated bool, tag []byte, dc i
 		rw = &obfConn{rw: c, enc: enc, dec: dec}
 	} else if bytes.Equal(tag, tagAbridged) {
 		c.Write([]byte{0xef})
-	} else {
+	} else if !bytes.Equal(tag, tagFull) {
 		c.Write(tag)
 	}
 
-	if err := reqPQ(rw, tag); err != nil {
+	if err := reqPQ(newFramer(rw, tag)); err != nil {
 		return 0, err
 	}
 	return time.Since(start), nil
 }
 
 // reqPQ sends an unencrypted req_pq_multi and waits for the matching resPQ.
-func reqPQ(rw io.ReadWriter, tag []byte) error {
+func reqPQ(f framer) error {
 	nonce := make([]byte, 16)
 	rand.Read(nonce)
 	msg := make([]byte, 20, 40)
@@ -474,11 +492,11 @@ func reqPQ(rw io.ReadWriter, tag []byte) error {
 	binary.LittleEndian.PutUint32(msg[16:20], 20)
 	msg = binary.LittleEndian.AppendUint32(msg, 0xbe7e8ef1)
 	msg = append(msg, nonce...)
-	if err := writeFrame(rw, tag, msg); err != nil {
+	if err := f.WriteFrame(msg); err != nil {
 		return err
 	}
 	for {
-		d, qa, err := readFrame(rw, tag)
+		d, qa, err := f.ReadFrame()
 		if err != nil {
 			return fmt.Errorf("no reply from Telegram through the MTProxy: %v", err)
 		}
@@ -508,7 +526,7 @@ func ProbeMTProxy(p Proxy) (time.Duration, error) {
 	}
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(10 * time.Second))
-	if err := reqPQ(up, tagIntermediate); err != nil {
+	if err := reqPQ(&tagFramer{rw: up, tag: tagIntermediate}); err != nil {
 		return 0, err
 	}
 	return time.Since(start), nil
@@ -534,6 +552,8 @@ func tagName(t []byte) string {
 		return "intermediate"
 	case bytes.Equal(t, tagPadded):
 		return "padded"
+	case bytes.Equal(t, tagFull):
+		return "full"
 	}
 	return "?"
 }

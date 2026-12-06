@@ -16,6 +16,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"math/big"
 	"net"
@@ -477,4 +478,70 @@ func stripPadding(d []byte) []byte {
 		return d[:24+((n-24)/16)*16]
 	}
 	return d[:n-n%4]
+}
+
+// tagFull marks the "TCP full" transport (Telethon's default): no prefix,
+// frames are len(4) + seq(4) + payload + crc32(4). MTProxy does not accept
+// it, so it is always re-framed.
+var tagFull = []byte("FULL")
+
+type framer interface {
+	ReadFrame() (data []byte, quickAck bool, err error)
+	WriteFrame(data []byte) error
+}
+
+type tagFramer struct {
+	rw  io.ReadWriter
+	tag []byte
+}
+
+func (f *tagFramer) ReadFrame() ([]byte, bool, error) { return readFrame(f.rw, f.tag) }
+func (f *tagFramer) WriteFrame(d []byte) error        { return writeFrame(f.rw, f.tag, d) }
+
+type fullFramer struct {
+	r          io.Reader
+	w          io.Writer
+	rseq, wseq uint32
+}
+
+func (f *fullFramer) ReadFrame() ([]byte, bool, error) {
+	hdr := make([]byte, 8)
+	if _, err := io.ReadFull(f.r, hdr); err != nil {
+		return nil, false, err
+	}
+	l := binary.LittleEndian.Uint32(hdr[:4])
+	if l < 12 || l > 16<<20 {
+		return nil, false, fmt.Errorf("tcp-full: bad frame length %d", l)
+	}
+	body := make([]byte, l-8)
+	if _, err := io.ReadFull(f.r, body); err != nil {
+		return nil, false, err
+	}
+	payload, crc := body[:len(body)-4], binary.LittleEndian.Uint32(body[len(body)-4:])
+	h := crc32.NewIEEE()
+	h.Write(hdr)
+	h.Write(payload)
+	if h.Sum32() != crc {
+		return nil, false, errors.New("tcp-full: bad crc32")
+	}
+	f.rseq++
+	return payload, false, nil
+}
+
+func (f *fullFramer) WriteFrame(d []byte) error {
+	out := make([]byte, 8, len(d)+12)
+	binary.LittleEndian.PutUint32(out[0:4], uint32(len(d)+12))
+	binary.LittleEndian.PutUint32(out[4:8], f.wseq)
+	out = append(out, d...)
+	out = binary.LittleEndian.AppendUint32(out, crc32.ChecksumIEEE(out))
+	f.wseq++
+	_, err := f.w.Write(out)
+	return err
+}
+
+func newFramer(rw io.ReadWriter, tag []byte) framer {
+	if bytes.Equal(tag, tagFull) {
+		return &fullFramer{r: rw, w: rw}
+	}
+	return &tagFramer{rw: rw, tag: tag}
 }
