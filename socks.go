@@ -97,7 +97,7 @@ func dcByIP(host string) (dc int16, known bool) {
 }
 
 func StartRunner(p Proxy, bind string) (*Runner, error) {
-	if p.Kind == KindVLESS {
+	if isXray(p.Kind) {
 		if _, err := xrayFor(p); err != nil {
 			return nil, err
 		}
@@ -216,14 +216,14 @@ func (r *Runner) handle(c net.Conn) {
 	}
 	var vl, mt []Proxy
 	for _, p := range cands {
-		if p.Kind == KindVLESS {
+		if isXray(p.Kind) {
 			vl = append(vl, p)
 		} else {
 			mt = append(mt, p)
 		}
 	}
 	// best config is VLESS: plain relay of whatever the client sends
-	if cands[0].Kind == KindVLESS {
+	if isXray(cands[0].Kind) {
 		c.SetDeadline(time.Time{})
 		r.relayRaw(c, nil, host, port, vl)
 		return
@@ -687,7 +687,7 @@ func (r *Runner) relayRaw(c net.Conn, pre []byte, host string, port int, cands [
 			}
 		}
 		if err != nil {
-			r.fail("VLESS %s failed for %s:%d: %v", p.Name, host, port, err)
+			r.fail("%s %s failed for %s:%d: %v", p.Kind, p.Name, host, port, err)
 			if r.report != nil {
 				r.report(p.ID, err)
 			}

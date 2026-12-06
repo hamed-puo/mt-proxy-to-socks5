@@ -96,10 +96,10 @@ button:disabled{opacity:.5;cursor:wait}
   </div>
 
   <div class="card">
-    <h2 id="formTitle">افزودن کانفیگ (MTProto یا VLESS)</h2>
+    <h2 id="formTitle">افزودن کانفیگ (MTProto، VLESS یا Shadowsocks)</h2>
     <div class="grid">
-      <div class="full"><label>لینک MTProto یا VLESS</label>
-        <input id="fl" placeholder="https://t.me/proxy?server=...  یا  vless://..."></div>
+      <div class="full"><label>لینک MTProto، VLESS یا Shadowsocks</label>
+        <input id="fl" placeholder="https://t.me/proxy?...  /  vless://...  /  ss://..."></div>
       <div><label>نام (اختیاری)</label><input id="fn"></div>
       <div><label>پورت SOCKS5 (خالی = خودکار)</label><input id="fp" type="number" min="1" max="65535"></div>
       <div><label>یوزرنیم SOCKS5 (خالی = تصادفی)</label><input id="fu"></div>
@@ -115,7 +115,7 @@ button:disabled{opacity:.5;cursor:wait}
       <button class="ghost hidden" id="cancelBtn" onclick="resetForm()">انصراف</button>
       <span class="err" id="ferr"></span>
     </div>
-    <div class="note" style="margin-top:12px"><b>MTProto:</b> فقط ترافیک خود تلگرام (اپ تلگرام، Pyrogram، Telethon). <b>VLESS:</b> هر نوع ترافیک TCP، از جمله Bot API (api.telegram.org) و مرورگر. اگر در SOCKS5 اصلی هر دو نوع باشند، درخواست‌هایی که تلگرامی نیستند خودکار از VLESS می‌روند. تماس صوتی/تصویری (UDP) پشتیبانی نمی‌شود.</div>
+    <div class="note" style="margin-top:12px"><b>MTProto:</b> فقط ترافیک خود تلگرام (اپ تلگرام، Pyrogram، Telethon). <b>VLESS و Shadowsocks:</b> هر نوع ترافیک TCP، از جمله Bot API (api.telegram.org) و مرورگر. اگر در SOCKS5 اصلی هر دو نوع باشند، درخواست‌هایی که تلگرامی نیستند خودکار از VLESS/Shadowsocks می‌روند. تماس صوتی/تصویری (UDP) پشتیبانی نمی‌شود.</div>
   </div>
 
   <div id="list"></div>
@@ -244,7 +244,7 @@ $('list').addEventListener('click', async e => {
   } catch(err){ toast(err.message); }
 });
 
-function resetForm(){ editing=null; ['fl','fn','fp','fu','fw','fo'].forEach(i=>$(i).value=''); $('fs').checked=true; $('fpool').checked=true; $('formTitle').textContent='افزودن کانفیگ (MTProto یا VLESS)'; $('saveBtn').textContent='ساخت SOCKS5'; $('cancelBtn').classList.add('hidden'); $('ferr').textContent=''; }
+function resetForm(){ editing=null; ['fl','fn','fp','fu','fw','fo'].forEach(i=>$(i).value=''); $('fs').checked=true; $('fpool').checked=true; $('formTitle').textContent='افزودن کانفیگ (MTProto، VLESS یا Shadowsocks)'; $('saveBtn').textContent='ساخت SOCKS5'; $('cancelBtn').classList.add('hidden'); $('ferr').textContent=''; }
 
 async function saveProxy(){
   $('ferr').textContent='';

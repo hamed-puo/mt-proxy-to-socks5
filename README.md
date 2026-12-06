@@ -1,9 +1,10 @@
-# MTProxy / VLESS → SOCKS5
+# MTProxy / VLESS / Shadowsocks → SOCKS5
 
 پنل وب (پیش‌فرض روی پورت **54655**) که لینک پروکسی MTProto تلگرام را می‌گیرد و روی همین سرور یک SOCKS5 با یوزر/پسورد می‌سازد، و لینک‌های `https://t.me/socks?...`، `tg://socks?...` و `socks5://user:pass@host:port` را برمی‌گرداند.
 
 > - کانفیگ **MTProto**: فقط ترافیک خود تلگرام (اپ تلگرام، Pyrogram، Telethon) از آن رد می‌شود.
 > - کانفیگ **VLESS** (`vless://...`؛ انتقال tcp، ws، grpc، httpupgrade، xhttp؛ امنیت none، tls، reality؛ رمزنگاری VLESS مثل mlkem768x25519plus): هر ترافیک TCP، از جمله Bot API و مرورگر.
+> - کانفیگ **Shadowsocks** (`ss://...`؛ روش‌های AEAD و 2022 مثل 2022-blake3-aes-256-gcm، بدون plugin): مثل VLESS، هر ترافیک TCP.
 > - تماس صوتی/تصویری (UDP) پشتیبانی نمی‌شود.
 
 ## استفاده برای ربات

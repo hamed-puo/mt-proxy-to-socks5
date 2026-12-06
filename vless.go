@@ -6,9 +6,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -21,10 +23,98 @@ import (
 	_ "github.com/xtls/xray-core/main/distro/all"
 )
 
-const KindVLESS = "vless"
+const (
+	KindVLESS = "vless"
+	KindSS    = "ss"
+)
 
-func isVLESSLink(link string) bool {
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(link)), "vless://")
+// linkKind returns the xray-based kind of a share link, or "" for MTProto.
+func linkKind(link string) string {
+	l := strings.ToLower(strings.TrimSpace(link))
+	switch {
+	case strings.HasPrefix(l, "vless://"):
+		return KindVLESS
+	case strings.HasPrefix(l, "ss://"):
+		return KindSS
+	}
+	return ""
+}
+
+// isXray: configs that run through an embedded xray-core instance
+// (general proxies: any TCP traffic can pass).
+func isXray(kind string) bool { return kind == KindVLESS || kind == KindSS }
+
+func xrayOutbound(link, outIP string) (map[string]any, *vlessInfo, error) {
+	if linkKind(link) == KindSS {
+		return ssOutbound(link, outIP)
+	}
+	return vlessOutbound(link, outIP)
+}
+
+func b64any(s string) ([]byte, error) {
+	s = strings.TrimRight(strings.TrimSpace(s), "=")
+	if b, err := base64.RawURLEncoding.DecodeString(s); err == nil {
+		return b, nil
+	}
+	return base64.RawStdEncoding.DecodeString(s)
+}
+
+// ssOutbound parses ss:// links: SIP002 (base64 or plain userinfo) and the
+// legacy fully-base64 form. Shadowsocks 2022 keys may contain '/' and ':'.
+func ssOutbound(link, outIP string) (map[string]any, *vlessInfo, error) {
+	s := strings.TrimSpace(link)[len("ss://"):]
+	name := ""
+	if i := strings.LastIndex(s, "#"); i >= 0 {
+		name, _ = url.PathUnescape(s[i+1:])
+		s = s[:i]
+	}
+	if i := strings.Index(s, "?"); i >= 0 {
+		q, _ := url.ParseQuery(s[i+1:])
+		if q.Get("plugin") != "" {
+			return nil, nil, errors.New("shadowsocks plugins (obfs, v2ray-plugin...) are not supported")
+		}
+		s = s[:i]
+	}
+	s = strings.TrimSuffix(s, "/")
+	if !strings.Contains(s, "@") { // legacy: base64(method:password@host:port)
+		b, err := b64any(s)
+		if err != nil {
+			return nil, nil, errors.New("ss link: cannot decode")
+		}
+		s = string(b)
+	}
+	at := strings.LastIndex(s, "@")
+	if at < 0 {
+		return nil, nil, errors.New("ss link must look like ss://method:password@host:port")
+	}
+	userinfo, hostport := s[:at], s[at+1:]
+	host, portStr, err := net.SplitHostPort(hostport)
+	if err != nil {
+		return nil, nil, fmt.Errorf("ss link: bad host:port: %v", err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return nil, nil, errors.New("ss link has no valid port")
+	}
+	if !strings.Contains(userinfo, ":") {
+		b, err := b64any(userinfo)
+		if err != nil {
+			return nil, nil, errors.New("ss link: cannot decode method:password")
+		}
+		userinfo = string(b)
+	} else if u, err := url.PathUnescape(userinfo); err == nil {
+		userinfo = u
+	}
+	method, pass, ok := strings.Cut(userinfo, ":")
+	if !ok || method == "" || pass == "" {
+		return nil, nil, errors.New("ss link: missing method or password")
+	}
+	ob := map[string]any{"protocol": "shadowsocks", "settings": map[string]any{
+		"address": host, "port": port, "method": strings.ToLower(method), "password": pass}}
+	if outIP != "" {
+		ob["sendThrough"] = outIP
+	}
+	return ob, &vlessInfo{Server: host, Port: port, Name: name, Network: "ss", Security: strings.ToLower(method)}, nil
 }
 
 type vlessInfo struct {
@@ -153,7 +243,7 @@ func vlessOutbound(link, outIP string) (map[string]any, *vlessInfo, error) {
 }
 
 func newXray(link, outIP string) (*core.Instance, error) {
-	ob, _, err := vlessOutbound(link, outIP)
+	ob, _, err := xrayOutbound(link, outIP)
 	if err != nil {
 		return nil, err
 	}
@@ -235,23 +325,45 @@ func ProbeVLESS(p Proxy) (time.Duration, error) {
 		return 0, err
 	}
 	if err := reqPQ(&tagFramer{rw: c, tag: tagIntermediate}); err != nil {
-		return 0, fmt.Errorf("no answer from Telegram through VLESS: %v", err)
+		return 0, fmt.Errorf("no answer from Telegram through %s: %v", p.Kind, err)
 	}
 	return time.Since(start), nil
 }
 
 // Probe dispatches on the config kind.
 func Probe(p Proxy) (time.Duration, error) {
-	if p.Kind == KindVLESS {
+	if isXray(p.Kind) {
 		return ProbeVLESS(p)
 	}
 	return ProbeMTProxy(p)
 }
 
-func vlessModeName(link string) string {
-	_, info, err := vlessOutbound(link, "")
-	if err != nil {
-		return "VLESS"
+func xrayModeName(link string) string {
+	_, info, err := xrayOutbound(link, "")
+	switch {
+	case err != nil:
+		return strings.ToUpper(linkKind(link))
+	case info.Network == "ss":
+		return "Shadowsocks " + info.Security
 	}
 	return "VLESS " + info.Network + "/" + info.Security
+}
+
+// newXrayCheck builds (but does not start) the xray config to validate a link.
+func newXrayCheck(link string) (bool, error) {
+	ob, _, err := xrayOutbound(link, "")
+	if err != nil {
+		return false, err
+	}
+	js, _ := json.Marshal(map[string]any{"log": map[string]any{"loglevel": "none"}, "outbounds": []any{ob}})
+	cfg, err := serial.LoadJSONConfig(bytes.NewReader(js))
+	if err != nil {
+		return false, fmt.Errorf("config: %v", err)
+	}
+	inst, err := core.New(cfg)
+	if err != nil {
+		return false, fmt.Errorf("config: %v", err)
+	}
+	inst.Close()
+	return true, nil
 }

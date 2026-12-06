@@ -66,14 +66,14 @@ func main() {
 
 func runSelfTest(link, outIP string) int {
 	var p Proxy
-	if isVLESSLink(link) {
-		_, info, err := vlessOutbound(link, outIP)
+	if k := linkKind(link); k != "" {
+		_, info, err := xrayOutbound(link, outIP)
 		if err != nil {
 			fmt.Println("link:", err)
 			return 1
 		}
-		fmt.Printf("VLESS %s:%d  %s\n", info.Server, info.Port, vlessModeName(link))
-		p = Proxy{ID: "selftest", Kind: KindVLESS, Link: strings.TrimSpace(link), Server: info.Server, Port: info.Port}
+		fmt.Printf("%s:%d  %s\n", info.Server, info.Port, xrayModeName(link))
+		p = Proxy{ID: "selftest", Kind: k, Link: strings.TrimSpace(link), Server: info.Server, Port: info.Port}
 	} else {
 		server, port, secret, err := ParseProxyLink(link)
 		if err != nil {
@@ -138,7 +138,7 @@ func runSelfTest(link, outIP string) int {
 			fmt.Printf("  OK   %-36s resPQ in %v\n", name, d.Round(time.Millisecond))
 		}
 	}
-	if p.Kind == KindVLESS {
+	if isXray(p.Kind) {
 		if d, status, err := TestHTTPS(addr, "t", "t"); err != nil {
 			fails++
 			fmt.Printf("  FAIL %-36s %v\n", "HTTPS api.telegram.org (Bot API)", err)

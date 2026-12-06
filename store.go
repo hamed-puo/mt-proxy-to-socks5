@@ -188,12 +188,16 @@ func boolOr(b *bool, def bool) bool {
 func (s *Store) validate(in *ProxyInput, selfID string, panelPort int) (*Proxy, error) {
 	var server, secret, kind, defName string
 	var port int
-	if isVLESSLink(in.Link) {
-		_, info, err := vlessOutbound(in.Link, "")
+	if k := linkKind(in.Link); k != "" {
+		_, info, err := xrayOutbound(in.Link, "")
 		if err != nil {
 			return nil, err
 		}
-		server, port, kind, defName = info.Server, info.Port, KindVLESS, info.Name
+		in.Link = strings.TrimSpace(in.Link)
+		if _, err := newXrayCheck(in.Link); err != nil {
+			return nil, err
+		}
+		server, port, kind, defName = info.Server, info.Port, k, info.Name
 		in.Link = strings.TrimSpace(in.Link)
 	} else {
 		var err error
@@ -398,8 +402,8 @@ func (s *Store) View(fallbackHost string) (string, PoolView, []ProxyView) {
 	out := []ProxyView{}
 	for _, p := range s.cfg.Proxies {
 		v := ProxyView{Proxy: *p, HostUsed: host}
-		if p.Kind == KindVLESS {
-			v.Mode = vlessModeName(p.Link)
+		if isXray(p.Kind) {
+			v.Mode = xrayModeName(p.Link)
 		} else if sec, err := ParseSecret(p.Secret); err == nil {
 			v.Mode = sec.ModeName()
 		}
