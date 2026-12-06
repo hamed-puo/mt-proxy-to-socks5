@@ -144,9 +144,14 @@ func (pn *Panel) Handler() http.Handler {
 		}
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	})
-	api.HandleFunc("POST /api/proxies/{id}/toggle", func(w http.ResponseWriter, r *http.Request) {
-		if err := pn.st.Toggle(r.PathValue("id")); err != nil {
-			jerr(w, 404, err.Error())
+	api.HandleFunc("POST /api/proxies/{id}/flags", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Single *bool `json:"single"`
+			InPool *bool `json:"in_pool"`
+		}
+		json.NewDecoder(r.Body).Decode(&in)
+		if err := pn.st.SetFlags(r.PathValue("id"), in.Single, in.InPool); err != nil {
+			jerr(w, 400, err.Error())
 			return
 		}
 		writeJSON(w, 200, map[string]bool{"ok": true})
@@ -157,12 +162,14 @@ func (pn *Panel) Handler() http.Handler {
 			jerr(w, 404, "not found")
 			return
 		}
-		if !p.Enabled {
-			jerr(w, 400, "proxy is disabled")
-			return
+		var d time.Duration
+		var err error
+		if p.Single { // full path through its own SOCKS5 port
+			addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(p.SocksPort))
+			d, err = TestThroughSocks(addr, p.User, p.Pass, true, tagIntermediate, 2)
+		} else {
+			d, err = ProbeMTProxy(p)
 		}
-		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(p.SocksPort))
-		d, err := TestThroughSocks(addr, p.User, p.Pass, true, tagIntermediate, 2)
 		if err != nil {
 			jerr(w, 502, err.Error())
 			return

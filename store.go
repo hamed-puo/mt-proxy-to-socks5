@@ -28,7 +28,8 @@ type Proxy struct {
 	User      string `json:"user"`
 	Pass      string `json:"pass"`
 	OutIP     string `json:"out_ip"`
-	Enabled   bool   `json:"enabled"`
+	Single    bool   `json:"enabled"` // own SOCKS5 port is listening
+	InPool    bool   `json:"in_pool"` // member of the main auto-select SOCKS5
 	Created   int64  `json:"created"`
 }
 
@@ -38,6 +39,7 @@ type Config struct {
 	AdminHash  string   `json:"admin_hash"`
 	PublicHost string   `json:"public_host"`
 	SocksBind  string   `json:"socks_bind"`
+	Schema     int      `json:"schema"`
 	Pool       PoolCfg  `json:"pool"`
 	Proxies    []*Proxy `json:"proxies"`
 }
@@ -86,6 +88,12 @@ func OpenStore(path string) (*Store, error) {
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
+	if s.cfg.Schema < 2 { // before per-config flags: every enabled config joined the pool
+		for _, p := range s.cfg.Proxies {
+			p.InPool = p.Single
+		}
+		s.cfg.Schema = 2
+	}
 	if s.cfg.SocksBind == "" {
 		s.cfg.SocksBind = "0.0.0.0"
 	}
@@ -129,7 +137,7 @@ func (s *Store) startLocked(p *Proxy) {
 		delete(s.runners, p.ID)
 	}
 	delete(s.errs, p.ID)
-	if !p.Enabled {
+	if !p.Single {
 		return
 	}
 	r, err := StartRunner(*p, s.cfg.SocksBind)
@@ -165,6 +173,15 @@ type ProxyInput struct {
 	User      string `json:"user"`
 	Pass      string `json:"pass"`
 	OutIP     string `json:"out_ip"`
+	Single    *bool  `json:"single"`
+	InPool    *bool  `json:"in_pool"`
+}
+
+func boolOr(b *bool, def bool) bool {
+	if b == nil {
+		return def
+	}
+	return *b
 }
 
 func (s *Store) validate(in *ProxyInput, selfID string, panelPort int) (*Proxy, error) {
@@ -228,7 +245,7 @@ func (s *Store) validate(in *ProxyInput, selfID string, panelPort int) (*Proxy, 
 		in.Name = server
 	}
 	return &Proxy{Name: in.Name, Link: in.Link, Server: server, Port: port, Secret: secret,
-		SocksPort: in.SocksPort, User: in.User, Pass: in.Pass, OutIP: in.OutIP, Enabled: true}, nil
+		SocksPort: in.SocksPort, User: in.User, Pass: in.Pass, OutIP: in.OutIP, Single: boolOr(in.Single, true), InPool: boolOr(in.InPool, true)}, nil
 }
 
 func (s *Store) Add(in ProxyInput, panelPort int) (*Proxy, error) {
@@ -263,7 +280,8 @@ func (s *Store) Update(id string, in ProxyInput, panelPort int) (*Proxy, error) 
 	if p.SocksPort != old.SocksPort && !portFree(p.SocksPort) {
 		return nil, fmt.Errorf("port %d is busy on this server", p.SocksPort)
 	}
-	p.ID, p.Created, p.Enabled = old.ID, old.Created, old.Enabled
+	p.ID, p.Created = old.ID, old.Created
+	p.Single, p.InPool = boolOr(in.Single, old.Single), boolOr(in.InPool, old.InPool)
 	*old = *p
 	delete(s.health, id)
 	s.startLocked(old)
@@ -295,7 +313,7 @@ func (s *Store) Delete(id string) error {
 	defer s.mu.Unlock()
 	for i, p := range s.cfg.Proxies {
 		if p.ID == id {
-			p.Enabled = false
+			p.Single = false
 			s.startLocked(p)
 			s.cfg.Proxies = append(s.cfg.Proxies[:i], s.cfg.Proxies[i+1:]...)
 			delete(s.health, id)
@@ -305,15 +323,27 @@ func (s *Store) Delete(id string) error {
 	return errors.New("not found")
 }
 
-func (s *Store) Toggle(id string) error {
+func (s *Store) SetFlags(id string, single, inPool *bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := s.find(id)
 	if p == nil {
 		return errors.New("not found")
 	}
-	p.Enabled = !p.Enabled
-	s.startLocked(p)
+	if single != nil && *single != p.Single {
+		if *single && !portFree(p.SocksPort) {
+			return fmt.Errorf("port %d is busy on this server", p.SocksPort)
+		}
+		p.Single = *single
+		s.startLocked(p)
+	}
+	if inPool != nil {
+		p.InPool = *inPool
+	}
+	if !p.Single && !p.InPool {
+		delete(s.health, p.ID)
+	}
+	go s.TriggerCheck()
 	return s.saveLocked()
 }
 

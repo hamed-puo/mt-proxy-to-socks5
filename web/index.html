@@ -36,6 +36,9 @@ button:disabled{opacity:.5;cursor:wait}
 #toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#000c;padding:8px 16px;border-radius:8px;display:none}
 .login{max-width:340px;margin:12vh auto}
 .hidden{display:none}
+.chk{display:inline-flex;align-items:center;gap:6px;color:var(--text);font-size:13px;margin:0;cursor:pointer;user-select:none}
+.chk input{width:auto;margin:0;accent-color:var(--acc);width:16px;height:16px}
+.flags{display:flex;gap:18px;flex-wrap:wrap;margin:10px 0 2px;padding:8px 10px;background:#0c111b;border:1px solid var(--line);border-radius:8px}
 </style>
 </head>
 <body>
@@ -102,6 +105,10 @@ button:disabled{opacity:.5;cursor:wait}
       <div><label>یوزرنیم SOCKS5 (خالی = تصادفی)</label><input id="fu"></div>
       <div><label>پسورد SOCKS5 (خالی = تصادفی)</label><input id="fw"></div>
       <div><label>IP خروجی سرور برای اتصال به MTProxy (خالی = پیش‌فرض)</label><input id="fo" placeholder="مثلاً 1.2.3.4"></div>
+      <div class="full flags">
+        <label class="chk"><input type="checkbox" id="fs" checked> پروکسی تکی (پورت SOCKS5 جدا)</label>
+        <label class="chk"><input type="checkbox" id="fpool" checked> عضو SOCKS5 اصلی (انتخاب خودکار)</label>
+      </div>
     </div>
     <div class="row" style="margin-top:12px">
       <button id="saveBtn" onclick="saveProxy()">ساخت SOCKS5</button>
@@ -160,8 +167,8 @@ function renderPool(){
   }
   $('poolState').innerHTML = !p.enabled ? '<span class="pill off">خاموش</span>' : p.running ? '<span class="pill ok">فعال</span>' : '<span class="pill bad">خطا</span>';
   if (!p.enabled || !p.port){ $('poolInfo').innerHTML = p.error ? `<div class="err">${esc(p.error)}</div>` : ''; return; }
-  const healthy = state.proxies.filter(x => x.enabled && x.health && x.health.ok).length;
-  const total = state.proxies.filter(x => x.enabled).length;
+  const healthy = state.proxies.filter(x => x.in_pool && x.health && x.health.ok).length;
+  const total = state.proxies.filter(x => x.in_pool).length;
   $('poolInfo').innerHTML = `
     <div class="stats"><span>بهترین الان: <b>${p.best ? esc(p.best)+' ('+p.best_ms+'ms)' : '—'}</b></span>
       <span>سالم: <b>${healthy} از ${total}</b></span>
@@ -188,24 +195,26 @@ function render(){
   if (!state.proxies.length){ L.innerHTML = '<div class="card muted">هنوز کانفیگی اضافه نشده.</div>'; return; }
   L.innerHTML = state.proxies.map(p => {
     const h = p.health;
-    const ping = !p.enabled ? '' : !h ? '<span class="pill off">در انتظار تست</span>'
+    const ping = !(p.enabled || p.in_pool) ? '<span class="pill off">بدون استفاده</span>' : !h ? '<span class="pill off">در انتظار تست</span>'
       : h.ok ? `<span class="pill ok">پینگ ${h.ms}ms</span>` : '<span class="pill bad">قطع</span>';
-    const st = !p.enabled ? '<span class="pill off">غیرفعال</span>' : p.running ? '<span class="pill ok">فعال</span>' : '<span class="pill bad">خطا</span>';
+    const st = !p.enabled ? '' : p.running ? '<span class="pill ok">تکی: فعال</span>' : '<span class="pill bad">تکی: خطا</span>';
+    const inPool = p.in_pool ? '<span class="pill ok">در SOCKS5 اصلی</span>' : '';
     return `<div class="card">
       <div class="row" style="justify-content:space-between">
-        <div class="row"><b>${esc(p.name)}</b>${st}${ping}<span class="muted" style="direction:ltr">${esc(p.server)}:${p.port} · ${esc(p.mode)}${p.out_ip?' · out '+esc(p.out_ip):''}</span></div>
+        <div class="row"><b>${esc(p.name)}</b>${ping}${st}${inPool}<span class="muted" style="direction:ltr">${esc(p.server)}:${p.port} · ${esc(p.mode)}${p.out_ip?' · out '+esc(p.out_ip):''}</span></div>
         <div class="row">
           <button class="ghost" data-act="test" data-id="${p.id}">تست</button>
           <button class="ghost" data-act="edit" data-id="${p.id}">ویرایش</button>
-          <button class="ghost" data-act="toggle" data-id="${p.id}">${p.enabled?'غیرفعال‌سازی':'فعال‌سازی'}</button>
           <button class="red" data-act="del" data-id="${p.id}">حذف</button>
         </div>
       </div>
-      <div class="stats"><span>پورت: <b>${p.socks_port}</b></span><span>یوزر: <b style="direction:ltr">${esc(p.user)}</b></span><span>پسورد: <b style="direction:ltr">${esc(p.pass)}</b></span>
+      <div class="stats">${p.enabled ? `<span>پورت: <b>${p.socks_port}</b></span><span>یوزر: <b style="direction:ltr">${esc(p.user)}</b></span><span>پسورد: <b style="direction:ltr">${esc(p.pass)}</b></span>` : ''}
         <span>اتصال فعال: <b>${p.active}</b></span><span>کل اتصال‌ها: <b>${p.total}</b></span><span>↑ <b>${fmtBytes(p.bytes_up)}</b></span><span>↓ <b>${fmtBytes(p.bytes_dn)}</b></span></div>
-      ${linkRow('تلگرام', p.tme_link)}
-      ${linkRow('tg://', p.tg_link)}
-      ${linkRow('socks5', p.socks5)}
+      <div class="flags">
+        <label class="chk"><input type="checkbox" data-flag="single" data-id="${p.id}" ${p.enabled?'checked':''}> پروکسی تکی (پورت ${p.socks_port})</label>
+        <label class="chk"><input type="checkbox" data-flag="in_pool" data-id="${p.id}" ${p.in_pool?'checked':''}> عضو SOCKS5 اصلی</label>
+      </div>
+      ${p.enabled ? linkRow('تلگرام', p.tme_link) + linkRow('tg://', p.tg_link) + linkRow('socks5', p.socks5) : ''}
       <div class="muted" id="t_${p.id}">${tests[p.id]||''}</div>
       ${h && !h.ok ? `<div class="err">تست خودکار: ${esc(h.err)}</div>` : ''}
       ${p.error ? `<div class="err">${esc(p.error)}</div>` : ''}
@@ -213,14 +222,19 @@ function render(){
   }).join('');
 }
 
+$('list').addEventListener('change', async e => {
+  const c = e.target; if (!c.dataset || !c.dataset.flag) return;
+  try { await api('POST','/api/proxies/'+c.dataset.id+'/flags', {[c.dataset.flag]: c.checked}); toast('ذخیره شد'); }
+  catch(err){ c.checked = !c.checked; toast(err.message); }
+  load();
+});
 $('list').addEventListener('click', async e => {
   const b = e.target.closest('button'); if (!b) return;
   if (b.dataset.copy !== undefined){ navigator.clipboard.writeText(b.dataset.copy).then(()=>toast('کپی شد'), ()=>toast('کپی نشد')); return; }
   const id = b.dataset.id, act = b.dataset.act, p = state.proxies.find(x=>x.id===id);
   try {
     if (act==='del'){ if (!confirm('حذف «'+p.name+'»؟')) return; await api('DELETE','/api/proxies/'+id); }
-    if (act==='toggle') await api('POST','/api/proxies/'+id+'/toggle',{});
-    if (act==='edit'){ editing=id; $('fl').value=p.link; $('fn').value=p.name; $('fp').value=p.socks_port; $('fu').value=p.user; $('fw').value=p.pass; $('fo').value=p.out_ip||'';
+    if (act==='edit'){ editing=id; $('fl').value=p.link; $('fn').value=p.name; $('fp').value=p.socks_port; $('fu').value=p.user; $('fw').value=p.pass; $('fo').value=p.out_ip||''; $('fs').checked=p.enabled; $('fpool').checked=p.in_pool;
       $('formTitle').textContent='ویرایش «'+p.name+'»'; $('saveBtn').textContent='ذخیره'; $('cancelBtn').classList.remove('hidden'); window.scrollTo({top:0,behavior:'smooth'}); return; }
     if (act==='test'){ const t=$('t_'+id); b.disabled=true; t.textContent='در حال تست اتصال به تلگرام از طریق این SOCKS5…';
       try { const r=await api('POST','/api/proxies/'+id+'/test',{}); tests[id]=t.innerHTML='<span style="color:var(--ok)">✓ تلگرام پاسخ داد ('+r.ms+'ms)</span>'; }
@@ -230,11 +244,11 @@ $('list').addEventListener('click', async e => {
   } catch(err){ toast(err.message); }
 });
 
-function resetForm(){ editing=null; ['fl','fn','fp','fu','fw','fo'].forEach(i=>$(i).value=''); $('formTitle').textContent='افزودن کانفیگ MTProto'; $('saveBtn').textContent='ساخت SOCKS5'; $('cancelBtn').classList.add('hidden'); $('ferr').textContent=''; }
+function resetForm(){ editing=null; ['fl','fn','fp','fu','fw','fo'].forEach(i=>$(i).value=''); $('fs').checked=true; $('fpool').checked=true; $('formTitle').textContent='افزودن کانفیگ MTProto'; $('saveBtn').textContent='ساخت SOCKS5'; $('cancelBtn').classList.add('hidden'); $('ferr').textContent=''; }
 
 async function saveProxy(){
   $('ferr').textContent='';
-  const body = {link:$('fl').value.trim(), name:$('fn').value.trim(), socks_port:parseInt($('fp').value)||0, user:$('fu').value.trim(), pass:$('fw').value, out_ip:$('fo').value.trim()};
+  const body = {link:$('fl').value.trim(), name:$('fn').value.trim(), socks_port:parseInt($('fp').value)||0, user:$('fu').value.trim(), pass:$('fw').value, out_ip:$('fo').value.trim(), single:$('fs').checked, in_pool:$('fpool').checked};
   if (!body.link){ $('ferr').textContent='لینک را وارد کنید'; return; }
   try { await api(editing?'PUT':'POST', editing?'/api/proxies/'+editing:'/api/proxies', body); toast(editing?'ذخیره شد':'ساخته شد'); resetForm(); load(); }
   catch(e){ $('ferr').textContent=e.message; }

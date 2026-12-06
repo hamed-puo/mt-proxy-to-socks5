@@ -1,7 +1,7 @@
 package main
 
 // Pool: one SOCKS5 endpoint that always routes through the fastest
-// working config. A background checker pings every enabled config.
+// working config. A background checker pings every config that is in use.
 
 import (
 	"errors"
@@ -56,7 +56,7 @@ func (s *Store) CheckAll() {
 	s.mu.Lock()
 	var list []Proxy
 	for _, p := range s.cfg.Proxies {
-		if p.Enabled {
+		if p.Single || p.InPool {
 			list = append(list, *p)
 		}
 	}
@@ -104,7 +104,7 @@ func (s *Store) poolCandidates() []Proxy {
 	defer s.mu.Unlock()
 	var good, unknown []Proxy
 	for _, p := range s.cfg.Proxies {
-		if !p.Enabled {
+		if !p.InPool {
 			continue
 		}
 		h, ok := s.health[p.ID]
@@ -227,7 +227,7 @@ func (s *Store) poolView(host string) PoolView {
 	}
 	var bestMs int64 = -1
 	for _, p := range s.cfg.Proxies {
-		if h, ok := s.health[p.ID]; ok && h.OK && p.Enabled && (bestMs < 0 || h.Ms < bestMs) {
+		if h, ok := s.health[p.ID]; ok && h.OK && p.InPool && (bestMs < 0 || h.Ms < bestMs) {
 			bestMs, v.Best, v.BestMs = h.Ms, p.Name, h.Ms
 		}
 	}
