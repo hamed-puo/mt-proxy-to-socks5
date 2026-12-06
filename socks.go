@@ -40,47 +40,58 @@ type Runner struct {
 	conns      map[net.Conn]struct{}
 }
 
-// dcByIP is the fallback when the client's handshake carries no DC id.
-func dcByIP(host string) int16 {
+// validDC: real DCs are 1..5 (negative = media), test DCs 10001..10005.
+func validDC(dc int16) bool {
+	a := int(dc)
+	if a < 0 {
+		a = -a
+	}
+	return (a >= 1 && a <= 5) || (a >= 10001 && a <= 10005)
+}
+
+// dcByIP maps a Telegram DC address to its DC id. known=false means a guess.
+func dcByIP(host string) (dc int16, known bool) {
 	ip := net.ParseIP(host)
 	if ip == nil {
-		return 2
+		return 2, false
 	}
 	if v4 := ip.To4(); v4 != nil {
+		a, b, c, d := v4[0], v4[1], v4[2], v4[3]
 		switch {
-		case v4[0] == 149 && v4[1] == 154 && v4[2] == 175:
-			if v4[3] == 100 || v4[3] == 102 {
-				return 3
+		case a == 149 && b == 154 && c == 175:
+			if d >= 100 && d <= 120 {
+				return 3, true
 			}
-			return 1
-		case v4[0] == 149 && v4[1] == 154 && v4[2] == 167:
-			if v4[3] == 91 || v4[3] == 92 {
-				return 4
+			return 1, true
+		case a == 149 && b == 154 && c == 167:
+			if d == 91 || d == 92 {
+				return 4, true
 			}
-			return 2
-		case v4[0] == 149 && v4[1] == 154 && v4[2] == 164:
-			return 4
-		case v4[0] == 91 && v4[1] == 108 && v4[2] == 56:
-			return 5
-		case v4[0] == 91 && v4[1] == 108 && v4[2] == 4:
-			return 4
+			return 2, true
+		case a == 149 && b == 154 && (c == 164 || c == 165 || c == 166):
+			return 4, true
+		case a == 95 && b == 161 && c == 76:
+			return 2, true
+		case a == 91 && b == 108 && c == 56:
+			return 5, true
+		case a == 91 && b == 108 && c == 4:
+			return 4, true
 		}
-		return 2
+		return 2, false
 	}
 	s := ip.String()
-	switch {
-	case strings.HasPrefix(s, "2001:b28:f23d:f001"):
-		return 1
-	case strings.HasPrefix(s, "2001:67c:4e8:f002"):
-		return 2
-	case strings.HasPrefix(s, "2001:b28:f23d:f003"):
-		return 3
-	case strings.HasPrefix(s, "2001:67c:4e8:f004"):
-		return 4
-	case strings.HasPrefix(s, "2001:b28:f23f:f005"):
-		return 5
+	for _, m := range []struct {
+		prefix string
+		dc     int16
+	}{
+		{"2001:b28:f23d:f001:", 1}, {"2001:67c:4e8:f002:", 2}, {"2001:b28:f23d:f003:", 3},
+		{"2001:67c:4e8:f004:", 4}, {"2001:b28:f23f:f005:", 5},
+	} {
+		if strings.HasPrefix(s, m.prefix) {
+			return m.dc, true
+		}
 	}
-	return 2
+	return 2, false
 }
 
 func StartRunner(p Proxy, bind string) (*Runner, error) {
@@ -231,10 +242,16 @@ func (r *Runner) handle(c net.Conn) {
 			transport = "obf"
 		}
 	}
+	// Telegram mobile apps leave random bytes where the DC id goes when they
+	// connect without a proxy secret, so only trust it when it is a real DC.
 	dcSrc := "handshake"
-	if dc == 0 {
-		dc = dcByIP(host)
+	if !validDC(dc) {
+		ipDC, known := dcByIP(host)
+		dc = ipDC
 		dcSrc = "ip"
+		if !known {
+			dcSrc = "unknown ip, guessed"
+		}
 	}
 
 	start := time.Now()
@@ -383,6 +400,12 @@ func (r *Runner) socksHandshake(c net.Conn) (string, error) {
 // TestThroughSocks connects to the local SOCKS5 port like a Telegram app,
 // sends req_pq_multi and checks that a matching resPQ comes back.
 func TestThroughSocks(addr, user, pass string, obfuscated bool, tag []byte, dc int16) (time.Duration, error) {
+	return testThroughSocks(addr, user, pass, obfuscated, tag, dc, false, false)
+}
+
+// testThroughSocks; phoneLike=true mimics Telegram mobile: random bytes instead of
+// the DC id in the handshake. v6 targets the DC's IPv6 address.
+func testThroughSocks(addr, user, pass string, obfuscated bool, tag []byte, dc int16, phoneLike, v6 bool) (time.Duration, error) {
 	start := time.Now()
 	c, err := net.DialTimeout("tcp", addr, 10*time.Second)
 	if err != nil {
@@ -401,8 +424,13 @@ func TestThroughSocks(addr, user, pass string, obfuscated bool, tag []byte, dc i
 	if _, err := io.ReadFull(c, b); err != nil || b[1] != 0 {
 		return 0, errors.New("socks: username/password rejected")
 	}
-	dcIP := map[int16][]byte{1: {149, 154, 175, 50}, 2: {149, 154, 167, 51}, 3: {149, 154, 175, 100}, 4: {149, 154, 167, 91}, 5: {91, 108, 56, 130}}[dc]
-	c.Write(append(append([]byte{5, 1, 0, 1}, dcIP...), 0x01, 0xbb))
+	if v6 {
+		dcIP6 := map[int16]string{1: "2001:b28:f23d:f001::a", 2: "2001:67c:4e8:f002::a", 3: "2001:b28:f23d:f003::a", 4: "2001:67c:4e8:f004::a", 5: "2001:b28:f23f:f005::a"}[dc]
+		c.Write(append(append([]byte{5, 1, 0, 4}, net.ParseIP(dcIP6).To16()...), 0x01, 0xbb))
+	} else {
+		dcIP := map[int16][]byte{1: {149, 154, 175, 50}, 2: {149, 154, 167, 51}, 3: {149, 154, 175, 100}, 4: {149, 154, 167, 91}, 5: {91, 108, 56, 130}}[dc]
+		c.Write(append(append([]byte{5, 1, 0, 1}, dcIP...), 0x01, 0xbb))
+	}
 	rep := make([]byte, 10)
 	if _, err := io.ReadFull(c, rep); err != nil || rep[1] != 0 {
 		return 0, errors.New("socks: CONNECT failed")
@@ -411,6 +439,14 @@ func TestThroughSocks(addr, user, pass string, obfuscated bool, tag []byte, dc i
 	var rw io.ReadWriter = c
 	if obfuscated {
 		init := genInit(tag, dc)
+		if phoneLike {
+			for {
+				rand.Read(init[60:62])
+				if !validDC(int16(binary.LittleEndian.Uint16(init[60:62]))) {
+					break
+				}
+			}
+		}
 		enc, dec := deriveObf(init, nil)
 		e := make([]byte, 64)
 		enc.XORKeyStream(e, init)

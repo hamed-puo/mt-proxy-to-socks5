@@ -114,6 +114,16 @@ func runSelfTest(link, outIP string) int {
 			fmt.Printf("  OK   %-36s resPQ in %v\n", c.name, d.Round(time.Millisecond))
 		}
 	}
+	for _, dc := range []int16{1, 2, 3, 4, 5} {
+		name := fmt.Sprintf("phone-like (no DC in handshake) DC%d v6", dc)
+		d, err := testThroughSocks(addr, "t", "t", true, tagAbridged, dc, true, true)
+		if err != nil {
+			fails++
+			fmt.Printf("  FAIL %-36s %v\n", name, err)
+		} else {
+			fmt.Printf("  OK   %-36s resPQ in %v\n", name, d.Round(time.Millisecond))
+		}
+	}
 	if _, err := TestThroughSocks(addr, "t", "wrong", true, tagAbridged, 2); err == nil {
 		fmt.Println("  FAIL wrong password was accepted")
 		fails++
