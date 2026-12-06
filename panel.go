@@ -168,7 +168,7 @@ func (pn *Panel) Handler() http.Handler {
 			addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(p.SocksPort))
 			d, err = TestThroughSocks(addr, p.User, p.Pass, true, tagIntermediate, 2)
 		} else {
-			d, err = ProbeMTProxy(p)
+			d, err = Probe(p)
 		}
 		if err != nil {
 			jerr(w, 502, err.Error())

@@ -69,10 +69,10 @@ func (s *Store) CheckAll() {
 		sem <- struct{}{}
 		go func(p Proxy) {
 			defer func() { <-sem; wg.Done() }()
-			d, err := ProbeMTProxy(p)
+			d, err := Probe(p)
 			// second try on failure, to avoid dropping a config on one lost packet
 			if err != nil {
-				d, err = ProbeMTProxy(p)
+				d, err = Probe(p)
 			}
 			h := Health{OK: err == nil, Ms: d.Milliseconds(), Checked: time.Now().Unix()}
 			if err != nil {

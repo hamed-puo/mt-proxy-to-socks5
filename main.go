@@ -65,21 +65,33 @@ func main() {
 }
 
 func runSelfTest(link, outIP string) int {
-	server, port, secret, err := ParseProxyLink(link)
-	if err != nil {
-		fmt.Println("link:", err)
-		return 1
+	var p Proxy
+	if isVLESSLink(link) {
+		_, info, err := vlessOutbound(link, outIP)
+		if err != nil {
+			fmt.Println("link:", err)
+			return 1
+		}
+		fmt.Printf("VLESS %s:%d  %s\n", info.Server, info.Port, vlessModeName(link))
+		p = Proxy{ID: "selftest", Kind: KindVLESS, Link: strings.TrimSpace(link), Server: info.Server, Port: info.Port}
+	} else {
+		server, port, secret, err := ParseProxyLink(link)
+		if err != nil {
+			fmt.Println("link:", err)
+			return 1
+		}
+		sec, err := ParseSecret(secret)
+		if err != nil {
+			fmt.Println("secret:", err)
+			return 1
+		}
+		fmt.Printf("MTProxy %s:%d  secret mode: %s\n", server, port, sec.ModeName())
+		p = Proxy{Server: server, Port: port, Secret: secret}
 	}
-	sec, err := ParseSecret(secret)
-	if err != nil {
-		fmt.Println("secret:", err)
-		return 1
-	}
-	fmt.Printf("MTProxy %s:%d  secret mode: %s\n", server, port, sec.ModeName())
 	if outIP != "" {
 		fmt.Printf("outgoing IP: %s\n", outIP)
 	}
-	p := Proxy{Name: "selftest", Server: server, Port: port, Secret: secret, SocksPort: 0, User: "t", Pass: "t", OutIP: outIP}
+	p.Name, p.User, p.Pass, p.OutIP = "selftest", "t", "t", outIP
 	ln, _ := net.Listen("tcp", "127.0.0.1:0")
 	p.SocksPort = ln.Addr().(*net.TCPAddr).Port
 	ln.Close()
@@ -126,6 +138,14 @@ func runSelfTest(link, outIP string) int {
 			fmt.Printf("  OK   %-36s resPQ in %v\n", name, d.Round(time.Millisecond))
 		}
 	}
+	if p.Kind == KindVLESS {
+		if d, status, err := TestHTTPS(addr, "t", "t"); err != nil {
+			fails++
+			fmt.Printf("  FAIL %-36s %v\n", "HTTPS api.telegram.org (Bot API)", err)
+		} else {
+			fmt.Printf("  OK   %-36s %q in %v\n", "HTTPS api.telegram.org (Bot API)", status, d.Round(time.Millisecond))
+		}
+	}
 	if _, err := TestThroughSocks(addr, "t", "wrong", true, tagAbridged, 2); err == nil {
 		fmt.Println("  FAIL wrong password was accepted")
 		fails++
@@ -168,6 +188,11 @@ func runSocksTest(link string) int {
 		} else {
 			fmt.Printf("  OK   DC%d  Telegram answered in %v\n", dc, d.Round(time.Millisecond))
 		}
+	}
+	if d, status, err := TestHTTPS(addr, user, pass); err != nil {
+		fmt.Printf("  --   HTTPS api.telegram.org: not available (%v) - needs a VLESS config\n", err)
+	} else {
+		fmt.Printf("  OK   HTTPS api.telegram.org (Bot API) %q in %v\n", status, d.Round(time.Millisecond))
 	}
 	if fails > 0 {
 		return 1

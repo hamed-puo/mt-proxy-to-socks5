@@ -24,6 +24,7 @@ type Proxy struct {
 	Server    string `json:"server"`
 	Port      int    `json:"port"`
 	Secret    string `json:"secret"`
+	Kind      string `json:"kind"` // "" = MTProto, "vless"
 	SocksPort int    `json:"socks_port"`
 	User      string `json:"user"`
 	Pass      string `json:"pass"`
@@ -185,12 +186,24 @@ func boolOr(b *bool, def bool) bool {
 }
 
 func (s *Store) validate(in *ProxyInput, selfID string, panelPort int) (*Proxy, error) {
-	server, port, secret, err := ParseProxyLink(in.Link)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := ParseSecret(secret); err != nil {
-		return nil, err
+	var server, secret, kind, defName string
+	var port int
+	if isVLESSLink(in.Link) {
+		_, info, err := vlessOutbound(in.Link, "")
+		if err != nil {
+			return nil, err
+		}
+		server, port, kind, defName = info.Server, info.Port, KindVLESS, info.Name
+		in.Link = strings.TrimSpace(in.Link)
+	} else {
+		var err error
+		server, port, secret, err = ParseProxyLink(in.Link)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := ParseSecret(secret); err != nil {
+			return nil, err
+		}
 	}
 	in.OutIP = strings.TrimSpace(in.OutIP)
 	if in.OutIP != "" {
@@ -242,9 +255,12 @@ func (s *Store) validate(in *ProxyInput, selfID string, panelPort int) (*Proxy, 
 		return nil, fmt.Errorf("port %d is already used by the panel or another proxy", in.SocksPort)
 	}
 	if in.Name == "" {
+		in.Name = defName
+	}
+	if in.Name == "" {
 		in.Name = server
 	}
-	return &Proxy{Name: in.Name, Link: in.Link, Server: server, Port: port, Secret: secret,
+	return &Proxy{Name: in.Name, Link: in.Link, Server: server, Port: port, Secret: secret, Kind: kind,
 		SocksPort: in.SocksPort, User: in.User, Pass: in.Pass, OutIP: in.OutIP, Single: boolOr(in.Single, true), InPool: boolOr(in.InPool, true)}, nil
 }
 
@@ -284,6 +300,7 @@ func (s *Store) Update(id string, in ProxyInput, panelPort int) (*Proxy, error) 
 	p.Single, p.InPool = boolOr(in.Single, old.Single), boolOr(in.InPool, old.InPool)
 	*old = *p
 	delete(s.health, id)
+	xrayDrop(id)
 	s.startLocked(old)
 	go s.TriggerCheck()
 	return old, s.saveLocked()
@@ -317,6 +334,7 @@ func (s *Store) Delete(id string) error {
 			s.startLocked(p)
 			s.cfg.Proxies = append(s.cfg.Proxies[:i], s.cfg.Proxies[i+1:]...)
 			delete(s.health, id)
+			xrayDrop(id)
 			return s.saveLocked()
 		}
 	}
@@ -380,7 +398,9 @@ func (s *Store) View(fallbackHost string) (string, PoolView, []ProxyView) {
 	out := []ProxyView{}
 	for _, p := range s.cfg.Proxies {
 		v := ProxyView{Proxy: *p, HostUsed: host}
-		if sec, err := ParseSecret(p.Secret); err == nil {
+		if p.Kind == KindVLESS {
+			v.Mode = vlessModeName(p.Link)
+		} else if sec, err := ParseSecret(p.Secret); err == nil {
 			v.Mode = sec.ModeName()
 		}
 		if r := s.runners[p.ID]; r != nil {

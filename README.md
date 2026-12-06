@@ -1,8 +1,10 @@
-# MTProxy → SOCKS5
+# MTProxy / VLESS → SOCKS5
 
 پنل وب (پیش‌فرض روی پورت **54655**) که لینک پروکسی MTProto تلگرام را می‌گیرد و روی همین سرور یک SOCKS5 با یوزر/پسورد می‌سازد، و لینک‌های `https://t.me/socks?...`، `tg://socks?...` و `socks5://user:pass@host:port` را برمی‌گرداند.
 
-> این SOCKS5 **فقط برای اپ تلگرام** کار می‌کند. هر اتصال، از هر مقصدی، از طریق MTProxy به سرورهای تلگرام فرستاده می‌شود. مرورگر، اپ‌های دیگر و تماس صوتی/تصویری (UDP) از آن رد نمی‌شوند.
+> - کانفیگ **MTProto**: فقط ترافیک خود تلگرام (اپ تلگرام، Pyrogram، Telethon) از آن رد می‌شود.
+> - کانفیگ **VLESS** (`vless://...`؛ انتقال tcp، ws، grpc، httpupgrade، xhttp؛ امنیت none، tls، reality؛ رمزنگاری VLESS مثل mlkem768x25519plus): هر ترافیک TCP، از جمله Bot API و مرورگر.
+> - تماس صوتی/تصویری (UDP) پشتیبانی نمی‌شود.
 
 ## استفاده برای ربات
 ربات باید با کتابخانه‌ای کار کند که **مستقیم پروتکل MTProto** را صحبت می‌کند (Telethon، Pyrogram، GramJS، TDLib/MadelineProto). مثال Pyrogram:
@@ -12,7 +14,7 @@ proxy = dict(scheme="socks5", hostname="SERVER_IP", port=54656, username="bot", 
 app = Client("bot", api_id=..., api_hash=..., bot_token="...", proxy=proxy)
 ```
 
-ربات‌هایی که از **Bot API روی HTTPS** (`api.telegram.org`، مثل python-telegram-bot، aiogram و telegraf) استفاده می‌کنند، از این SOCKS5 رد **نمی‌شوند**.
+اگر فقط کانفیگ MTProto داری، ربات‌هایی که از **Bot API روی HTTPS** (`api.telegram.org`، مثل python-telegram-bot، aiogram و telegraf) استفاده می‌کنند، از این SOCKS5 رد **نمی‌شوند**. با یک کانفیگ VLESS این ربات‌ها هم کار می‌کنند.
 
 ## ساخت (روی سیستم خودت)
 
@@ -66,7 +68,10 @@ journalctl -u mtsocks -f
 ./mtsocks -port 54655 -data data/config.json
 ```
 
-## انواع secret پشتیبانی‌شده
+## ساخت از سورس
+پروژه به Go 1.26 نیاز دارد (موتور VLESS از xray-core است). اگر Go قدیمی‌تر باشد، `go` خودش نسخهٔ لازم را دانلود می‌کند.
+
+## انواع secret پشتیبانی‌شده (MTProto)
 - ساده: 16 بایت، به‌صورت hex یا base64
 - `dd`: padded intermediate
 - `ee`: FakeTLS (با دامنه) — پیاده‌سازی شده ولی هنوز روی یک سرور ee واقعی تست نشده
