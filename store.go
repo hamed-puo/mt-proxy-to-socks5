@@ -28,6 +28,7 @@ type Proxy struct {
 	SocksPort int    `json:"socks_port"`
 	User      string `json:"user"`
 	Pass      string `json:"pass"`
+	OutIP     string `json:"out_ip"`
 	Enabled   bool   `json:"enabled"`
 	Created   int64  `json:"created"`
 }
@@ -157,6 +158,7 @@ type ProxyInput struct {
 	SocksPort int    `json:"socks_port"`
 	User      string `json:"user"`
 	Pass      string `json:"pass"`
+	OutIP     string `json:"out_ip"`
 }
 
 func (s *Store) validate(in *ProxyInput, selfID string, panelPort int) (*Proxy, error) {
@@ -166,6 +168,17 @@ func (s *Store) validate(in *ProxyInput, selfID string, panelPort int) (*Proxy, 
 	}
 	if _, err := ParseSecret(secret); err != nil {
 		return nil, err
+	}
+	in.OutIP = strings.TrimSpace(in.OutIP)
+	if in.OutIP != "" {
+		if net.ParseIP(in.OutIP) == nil {
+			return nil, errors.New("outgoing IP is not a valid IP address")
+		}
+		ln, err := net.Listen("tcp", net.JoinHostPort(in.OutIP, "0"))
+		if err != nil {
+			return nil, fmt.Errorf("IP %s is not assigned to this server", in.OutIP)
+		}
+		ln.Close()
 	}
 	if len(in.User) > 255 || len(in.Pass) > 255 {
 		return nil, errors.New("username/password too long")
@@ -206,7 +219,7 @@ func (s *Store) validate(in *ProxyInput, selfID string, panelPort int) (*Proxy, 
 		in.Name = server
 	}
 	return &Proxy{Name: in.Name, Link: in.Link, Server: server, Port: port, Secret: secret,
-		SocksPort: in.SocksPort, User: in.User, Pass: in.Pass, Enabled: true}, nil
+		SocksPort: in.SocksPort, User: in.User, Pass: in.Pass, OutIP: in.OutIP, Enabled: true}, nil
 }
 
 func (s *Store) Add(in ProxyInput, panelPort int) (*Proxy, error) {

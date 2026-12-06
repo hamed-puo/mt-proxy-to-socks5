@@ -20,12 +20,13 @@ func main() {
 	adminUser := flag.String("admin-user", "", "set panel admin username (with -admin-pass)")
 	adminPass := flag.String("admin-pass", "", "set panel admin password")
 	selftest := flag.String("selftest", "", "test an MTProxy link end-to-end and exit")
+	outIP := flag.String("out-ip", "", "with -selftest: connect to the MTProxy from this local IP")
 	testSocks := flag.String("testsocks", "", "test a running SOCKS5 link (socks5://user:pass@host:port or t.me/socks link) and exit")
 	setOnly := flag.Bool("set-admin-only", false, "with -admin-pass: save the panel login and exit")
 	flag.Parse()
 
 	if *selftest != "" {
-		os.Exit(runSelfTest(*selftest))
+		os.Exit(runSelfTest(*selftest, *outIP))
 	}
 	if *testSocks != "" {
 		os.Exit(runSocksTest(*testSocks))
@@ -62,7 +63,7 @@ func main() {
 	log.Fatal(srv.ListenAndServe())
 }
 
-func runSelfTest(link string) int {
+func runSelfTest(link, outIP string) int {
 	server, port, secret, err := ParseProxyLink(link)
 	if err != nil {
 		fmt.Println("link:", err)
@@ -74,7 +75,10 @@ func runSelfTest(link string) int {
 		return 1
 	}
 	fmt.Printf("MTProxy %s:%d  secret mode: %s\n", server, port, sec.ModeName())
-	p := Proxy{Name: "selftest", Server: server, Port: port, Secret: secret, SocksPort: 0, User: "t", Pass: "t"}
+	if outIP != "" {
+		fmt.Printf("outgoing IP: %s\n", outIP)
+	}
+	p := Proxy{Name: "selftest", Server: server, Port: port, Secret: secret, SocksPort: 0, User: "t", Pass: "t", OutIP: outIP}
 	ln, _ := net.Listen("tcp", "127.0.0.1:0")
 	p.SocksPort = ln.Addr().(*net.TCPAddr).Port
 	ln.Close()

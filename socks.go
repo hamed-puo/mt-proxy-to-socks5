@@ -191,9 +191,13 @@ func (r *Runner) handle(c net.Conn) {
 	if (r.sec.Mode == ModeDD || r.sec.Mode == ModeTLS) && !bytes.Equal(tag, tagPadded) {
 		upTag = tagPadded
 	}
-	up, upConn, err := DialMTProxy(r.p.Server, r.p.Port, r.sec, upTag, dc, 15*time.Second)
+	up, upConn, err := DialMTProxy(r.p.Server, r.p.Port, r.sec, upTag, dc, r.p.OutIP, 15*time.Second)
 	if err != nil {
-		r.fail("MTProxy %s:%d unreachable: %v", r.p.Server, r.p.Port, err)
+		if r.p.OutIP != "" {
+			r.fail("MTProxy %s:%d unreachable from %s: %v", r.p.Server, r.p.Port, r.p.OutIP, err)
+		} else {
+			r.fail("MTProxy %s:%d unreachable: %v", r.p.Server, r.p.Port, err)
+		}
 		return
 	}
 	r.track(upConn, true)

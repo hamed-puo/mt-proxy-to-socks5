@@ -359,8 +359,22 @@ func fakeTLSHandshake(c net.Conn, sec *Secret) (*tlsConn, error) {
 
 // DialMTProxy connects to the MTProxy and returns a plaintext transport stream
 // already speaking protocol `tag` towards datacenter `dc`.
-func DialMTProxy(server string, port int, sec *Secret, tag []byte, dc int16, timeout time.Duration) (io.ReadWriter, net.Conn, error) {
-	c, err := net.DialTimeout("tcp", net.JoinHostPort(server, strconv.Itoa(port)), timeout)
+func DialMTProxy(server string, port int, sec *Secret, tag []byte, dc int16, outIP string, timeout time.Duration) (io.ReadWriter, net.Conn, error) {
+	d := net.Dialer{Timeout: timeout}
+	network := "tcp"
+	if outIP != "" {
+		ip := net.ParseIP(outIP)
+		if ip == nil {
+			return nil, nil, fmt.Errorf("bad outgoing IP %q", outIP)
+		}
+		d.LocalAddr = &net.TCPAddr{IP: ip}
+		if ip.To4() != nil {
+			network = "tcp4"
+		} else {
+			network = "tcp6"
+		}
+	}
+	c, err := d.Dial(network, net.JoinHostPort(server, strconv.Itoa(port)))
 	if err != nil {
 		return nil, nil, err
 	}

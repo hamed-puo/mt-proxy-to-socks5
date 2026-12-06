@@ -81,6 +81,7 @@ button:disabled{opacity:.5;cursor:wait}
       <div><label>پورت SOCKS5 (خالی = خودکار)</label><input id="fp" type="number" min="1" max="65535"></div>
       <div><label>یوزرنیم SOCKS5 (خالی = تصادفی)</label><input id="fu"></div>
       <div><label>پسورد SOCKS5 (خالی = تصادفی)</label><input id="fw"></div>
+      <div><label>IP خروجی سرور برای اتصال به MTProxy (خالی = پیش‌فرض)</label><input id="fo" placeholder="مثلاً 1.2.3.4"></div>
     </div>
     <div class="row" style="margin-top:12px">
       <button id="saveBtn" onclick="saveProxy()">ساخت SOCKS5</button>
@@ -141,7 +142,7 @@ function render(){
     const st = !p.enabled ? '<span class="pill off">غیرفعال</span>' : p.running ? '<span class="pill ok">فعال</span>' : '<span class="pill bad">خطا</span>';
     return `<div class="card">
       <div class="row" style="justify-content:space-between">
-        <div class="row"><b>${esc(p.name)}</b>${st}<span class="muted" style="direction:ltr">${esc(p.server)}:${p.port} · ${esc(p.mode)}</span></div>
+        <div class="row"><b>${esc(p.name)}</b>${st}<span class="muted" style="direction:ltr">${esc(p.server)}:${p.port} · ${esc(p.mode)}${p.out_ip?' · out '+esc(p.out_ip):''}</span></div>
         <div class="row">
           <button class="ghost" data-act="test" data-id="${p.id}">تست</button>
           <button class="ghost" data-act="edit" data-id="${p.id}">ویرایش</button>
@@ -167,7 +168,7 @@ $('list').addEventListener('click', async e => {
   try {
     if (act==='del'){ if (!confirm('حذف «'+p.name+'»؟')) return; await api('DELETE','/api/proxies/'+id); }
     if (act==='toggle') await api('POST','/api/proxies/'+id+'/toggle',{});
-    if (act==='edit'){ editing=id; $('fl').value=p.link; $('fn').value=p.name; $('fp').value=p.socks_port; $('fu').value=p.user; $('fw').value=p.pass;
+    if (act==='edit'){ editing=id; $('fl').value=p.link; $('fn').value=p.name; $('fp').value=p.socks_port; $('fu').value=p.user; $('fw').value=p.pass; $('fo').value=p.out_ip||'';
       $('formTitle').textContent='ویرایش «'+p.name+'»'; $('saveBtn').textContent='ذخیره'; $('cancelBtn').classList.remove('hidden'); window.scrollTo({top:0,behavior:'smooth'}); return; }
     if (act==='test'){ const t=$('t_'+id); b.disabled=true; t.textContent='در حال تست اتصال به تلگرام از طریق این SOCKS5…';
       try { const r=await api('POST','/api/proxies/'+id+'/test',{}); tests[id]=t.innerHTML='<span style="color:var(--ok)">✓ تلگرام پاسخ داد ('+r.ms+'ms)</span>'; }
@@ -177,11 +178,11 @@ $('list').addEventListener('click', async e => {
   } catch(err){ toast(err.message); }
 });
 
-function resetForm(){ editing=null; ['fl','fn','fp','fu','fw'].forEach(i=>$(i).value=''); $('formTitle').textContent='افزودن کانفیگ MTProto'; $('saveBtn').textContent='ساخت SOCKS5'; $('cancelBtn').classList.add('hidden'); $('ferr').textContent=''; }
+function resetForm(){ editing=null; ['fl','fn','fp','fu','fw','fo'].forEach(i=>$(i).value=''); $('formTitle').textContent='افزودن کانفیگ MTProto'; $('saveBtn').textContent='ساخت SOCKS5'; $('cancelBtn').classList.add('hidden'); $('ferr').textContent=''; }
 
 async function saveProxy(){
   $('ferr').textContent='';
-  const body = {link:$('fl').value.trim(), name:$('fn').value.trim(), socks_port:parseInt($('fp').value)||0, user:$('fu').value.trim(), pass:$('fw').value};
+  const body = {link:$('fl').value.trim(), name:$('fn').value.trim(), socks_port:parseInt($('fp').value)||0, user:$('fu').value.trim(), pass:$('fw').value, out_ip:$('fo').value.trim()};
   if (!body.link){ $('ferr').textContent='لینک را وارد کنید'; return; }
   try { await api(editing?'PUT':'POST', editing?'/api/proxies/'+editing:'/api/proxies', body); toast(editing?'ذخیره شد':'ساخته شد'); resetForm(); load(); }
   catch(e){ $('ferr').textContent=e.message; }
