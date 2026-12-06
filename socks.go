@@ -29,12 +29,15 @@ type Stats struct {
 }
 
 type Runner struct {
-	p     Proxy
-	sec   *Secret
-	ln    net.Listener
-	stats *Stats
-	mu    sync.Mutex
-	conns map[net.Conn]struct{}
+	name       string
+	user, pass string
+	pick       func() []Proxy           // upstream candidates, best first
+	report     func(id string, e error) // optional: called when an upstream dial fails
+	lastUsed   atomic.Value             // string: name of the last upstream used
+	ln         net.Listener
+	stats      *Stats
+	mu         sync.Mutex
+	conns      map[net.Conn]struct{}
 }
 
 // dcByIP is the fallback when the client's handshake carries no DC id.
@@ -81,18 +84,60 @@ func dcByIP(host string) int16 {
 }
 
 func StartRunner(p Proxy, bind string) (*Runner, error) {
-	sec, err := ParseSecret(p.Secret)
+	if _, err := ParseSecret(p.Secret); err != nil {
+		return nil, err
+	}
+	return startListener(p.Name, p.User, p.Pass, bind, p.SocksPort, func() []Proxy { return []Proxy{p} }, nil)
+}
+
+func startListener(name, user, pass, bind string, port int, pick func() []Proxy, report func(string, error)) (*Runner, error) {
+	ln, err := net.Listen("tcp", net.JoinHostPort(bind, strconv.Itoa(port)))
 	if err != nil {
 		return nil, err
 	}
-	ln, err := net.Listen("tcp", net.JoinHostPort(bind, strconv.Itoa(p.SocksPort)))
-	if err != nil {
-		return nil, err
-	}
-	r := &Runner{p: p, sec: sec, ln: ln, stats: &Stats{}, conns: map[net.Conn]struct{}{}}
+	r := &Runner{name: name, user: user, pass: pass, pick: pick, report: report, ln: ln, stats: &Stats{}, conns: map[net.Conn]struct{}{}}
 	r.stats.LastErr.Store("")
+	r.lastUsed.Store("")
 	go r.serve()
 	return r, nil
+}
+
+// dialBest tries the candidates in order and returns the first working upstream.
+func (r *Runner) dialBest(tag []byte, dc int16) (io.ReadWriter, net.Conn, []byte, error) {
+	cands := r.pick()
+	if len(cands) == 0 {
+		r.fail("no usable MTProto config")
+		return nil, nil, nil, errors.New("no upstream")
+	}
+	if len(cands) > 3 {
+		cands = cands[:3]
+	}
+	var lastErr error
+	for _, p := range cands {
+		sec, err := ParseSecret(p.Secret)
+		if err != nil {
+			continue
+		}
+		upTag := tag
+		if (sec.Mode == ModeDD || sec.Mode == ModeTLS) && !bytes.Equal(tag, tagPadded) {
+			upTag = tagPadded
+		}
+		up, conn, err := DialMTProxy(p.Server, p.Port, sec, upTag, dc, p.OutIP, 10*time.Second)
+		if err == nil {
+			r.lastUsed.Store(p.Name)
+			return up, conn, upTag, nil
+		}
+		lastErr = err
+		from := ""
+		if p.OutIP != "" {
+			from = " from " + p.OutIP
+		}
+		r.fail("MTProxy %s (%s:%d) unreachable%s: %v", p.Name, p.Server, p.Port, from, err)
+		if r.report != nil {
+			r.report(p.ID, err)
+		}
+	}
+	return nil, nil, nil, lastErr
 }
 
 func (r *Runner) Stop() {
@@ -131,7 +176,7 @@ func (r *Runner) track(c net.Conn, add bool) {
 func (r *Runner) fail(format string, a ...any) {
 	msg := fmt.Sprintf(format, a...)
 	r.stats.LastErr.Store(time.Now().Format("15:04:05") + " " + msg)
-	log.Printf("[%s] %s", r.p.Name, msg)
+	log.Printf("[%s] %s", r.name, msg)
 }
 
 func (r *Runner) handle(c net.Conn) {
@@ -187,17 +232,8 @@ func (r *Runner) handle(c net.Conn) {
 		dc = dcByIP(host)
 	}
 
-	upTag := tag
-	if (r.sec.Mode == ModeDD || r.sec.Mode == ModeTLS) && !bytes.Equal(tag, tagPadded) {
-		upTag = tagPadded
-	}
-	up, upConn, err := DialMTProxy(r.p.Server, r.p.Port, r.sec, upTag, dc, r.p.OutIP, 15*time.Second)
+	up, upConn, upTag, err := r.dialBest(tag, dc)
 	if err != nil {
-		if r.p.OutIP != "" {
-			r.fail("MTProxy %s:%d unreachable from %s: %v", r.p.Server, r.p.Port, r.p.OutIP, err)
-		} else {
-			r.fail("MTProxy %s:%d unreachable: %v", r.p.Server, r.p.Port, err)
-		}
 		return
 	}
 	r.track(upConn, true)
@@ -278,8 +314,8 @@ func (r *Runner) socksHandshake(c net.Conn) (string, error) {
 	if _, err := io.ReadFull(c, pass); err != nil {
 		return "", err
 	}
-	okU := subtle.ConstantTimeCompare(user, []byte(r.p.User)) == 1
-	okP := subtle.ConstantTimeCompare(pass, []byte(r.p.Pass)) == 1
+	okU := subtle.ConstantTimeCompare(user, []byte(r.user)) == 1
+	okP := subtle.ConstantTimeCompare(pass, []byte(r.pass)) == 1
 	if !okU || !okP {
 		c.Write([]byte{1, 1})
 		r.fail("wrong username/password from %s", c.RemoteAddr())
@@ -368,6 +404,14 @@ func TestThroughSocks(addr, user, pass string, obfuscated bool, tag []byte, dc i
 		c.Write(tag)
 	}
 
+	if err := reqPQ(rw, tag); err != nil {
+		return 0, err
+	}
+	return time.Since(start), nil
+}
+
+// reqPQ sends an unencrypted req_pq_multi and waits for the matching resPQ.
+func reqPQ(rw io.ReadWriter, tag []byte) error {
 	nonce := make([]byte, 16)
 	rand.Read(nonce)
 	msg := make([]byte, 20, 40)
@@ -376,24 +420,43 @@ func TestThroughSocks(addr, user, pass string, obfuscated bool, tag []byte, dc i
 	msg = binary.LittleEndian.AppendUint32(msg, 0xbe7e8ef1)
 	msg = append(msg, nonce...)
 	if err := writeFrame(rw, tag, msg); err != nil {
-		return 0, err
+		return err
 	}
 	for {
 		d, qa, err := readFrame(rw, tag)
 		if err != nil {
-			return 0, fmt.Errorf("no reply from Telegram through the MTProxy: %v", err)
+			return fmt.Errorf("no reply from Telegram through the MTProxy: %v", err)
 		}
 		if qa {
 			continue
 		}
 		if len(d) == 4 {
-			return 0, fmt.Errorf("Telegram returned error code %d", int32(binary.LittleEndian.Uint32(d)))
+			return fmt.Errorf("Telegram returned error code %d", int32(binary.LittleEndian.Uint32(d)))
 		}
 		if len(d) < 40 || binary.LittleEndian.Uint32(d[20:24]) != 0x05162463 || !bytes.Equal(d[24:40], nonce) {
-			return 0, errors.New("unexpected reply (not resPQ)")
+			return errors.New("unexpected reply (not resPQ)")
 		}
-		return time.Since(start), nil
+		return nil
 	}
+}
+
+// ProbeMTProxy measures a full round trip to Telegram through one config.
+func ProbeMTProxy(p Proxy) (time.Duration, error) {
+	sec, err := ParseSecret(p.Secret)
+	if err != nil {
+		return 0, err
+	}
+	start := time.Now()
+	up, conn, err := DialMTProxy(p.Server, p.Port, sec, tagIntermediate, 2, p.OutIP, 10*time.Second)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := reqPQ(up, tagIntermediate); err != nil {
+		return 0, err
+	}
+	return time.Since(start), nil
 }
 
 type countW struct {

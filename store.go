@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -39,15 +38,20 @@ type Config struct {
 	AdminHash  string   `json:"admin_hash"`
 	PublicHost string   `json:"public_host"`
 	SocksBind  string   `json:"socks_bind"`
+	Pool       PoolCfg  `json:"pool"`
 	Proxies    []*Proxy `json:"proxies"`
 }
 
 type Store struct {
-	path    string
-	mu      sync.Mutex
-	cfg     Config
-	runners map[string]*Runner
-	errs    map[string]string
+	path     string
+	mu       sync.Mutex
+	cfg      Config
+	runners  map[string]*Runner
+	errs     map[string]string
+	health   map[string]Health
+	pool     *Runner
+	poolErr  string
+	checkNow chan struct{}
 }
 
 func randHex(n int) string {
@@ -72,7 +76,8 @@ func hashPass(salt, pass string) string {
 }
 
 func OpenStore(path string) (*Store, error) {
-	s := &Store{path: path, runners: map[string]*Runner{}, errs: map[string]string{}}
+	s := &Store{path: path, runners: map[string]*Runner{}, errs: map[string]string{},
+		health: map[string]Health{}, checkNow: make(chan struct{}, 1)}
 	b, err := os.ReadFile(path)
 	if err == nil {
 		if err := json.Unmarshal(b, &s.cfg); err != nil {
@@ -141,6 +146,7 @@ func (s *Store) StartAll() {
 	for _, p := range s.cfg.Proxies {
 		s.startLocked(p)
 	}
+	s.startPoolLocked()
 }
 
 func portFree(port int) bool {
@@ -190,6 +196,9 @@ func (s *Store) validate(in *ProxyInput, selfID string, panelPort int) (*Proxy, 
 		in.Pass = randToken(14)
 	}
 	used := map[int]bool{panelPort: true}
+	if s.cfg.Pool.Port > 0 {
+		used[s.cfg.Pool.Port] = true
+	}
 	for _, p := range s.cfg.Proxies {
 		if p.ID != selfID {
 			used[p.SocksPort] = true
@@ -236,6 +245,7 @@ func (s *Store) Add(in ProxyInput, panelPort int) (*Proxy, error) {
 	p.Created = time.Now().Unix()
 	s.cfg.Proxies = append(s.cfg.Proxies, p)
 	s.startLocked(p)
+	go s.TriggerCheck()
 	return p, s.saveLocked()
 }
 
@@ -255,7 +265,9 @@ func (s *Store) Update(id string, in ProxyInput, panelPort int) (*Proxy, error) 
 	}
 	p.ID, p.Created, p.Enabled = old.ID, old.Created, old.Enabled
 	*old = *p
+	delete(s.health, id)
 	s.startLocked(old)
+	go s.TriggerCheck()
 	return old, s.saveLocked()
 }
 
@@ -286,6 +298,7 @@ func (s *Store) Delete(id string) error {
 			p.Enabled = false
 			s.startLocked(p)
 			s.cfg.Proxies = append(s.cfg.Proxies[:i], s.cfg.Proxies[i+1:]...)
+			delete(s.health, id)
 			return s.saveLocked()
 		}
 	}
@@ -313,20 +326,21 @@ func (s *Store) SetPublicHost(h string) error {
 
 type ProxyView struct {
 	Proxy
-	Mode     string `json:"mode"`
-	Running  bool   `json:"running"`
-	Error    string `json:"error"`
-	Active   int64  `json:"active"`
-	Total    int64  `json:"total"`
-	BytesUp  int64  `json:"bytes_up"`
-	BytesDn  int64  `json:"bytes_dn"`
-	TmeLink  string `json:"tme_link"`
-	TgLink   string `json:"tg_link"`
-	Socks5   string `json:"socks5"`
-	HostUsed string `json:"host_used"`
+	Mode     string  `json:"mode"`
+	Running  bool    `json:"running"`
+	Error    string  `json:"error"`
+	Active   int64   `json:"active"`
+	Total    int64   `json:"total"`
+	BytesUp  int64   `json:"bytes_up"`
+	BytesDn  int64   `json:"bytes_dn"`
+	TmeLink  string  `json:"tme_link"`
+	TgLink   string  `json:"tg_link"`
+	Socks5   string  `json:"socks5"`
+	HostUsed string  `json:"host_used"`
+	Health   *Health `json:"health"`
 }
 
-func (s *Store) View(fallbackHost string) (string, []ProxyView) {
+func (s *Store) View(fallbackHost string) (string, PoolView, []ProxyView) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	host := s.cfg.PublicHost
@@ -350,12 +364,12 @@ func (s *Store) View(fallbackHost string) (string, []ProxyView) {
 		if e := s.errs[p.ID]; e != "" {
 			v.Error = e
 		}
-		qe := func(x string) string { return strings.ReplaceAll(url.QueryEscape(x), "+", "%20") }
-		q := "server=" + qe(host) + "&port=" + strconv.Itoa(p.SocksPort) + "&user=" + qe(p.User) + "&pass=" + qe(p.Pass)
-		v.TmeLink = "https://t.me/socks?" + q
-		v.TgLink = "tg://socks?" + q
-		v.Socks5 = "socks5://" + url.UserPassword(p.User, p.Pass).String() + "@" + net.JoinHostPort(host, strconv.Itoa(p.SocksPort))
+		v.TmeLink, v.TgLink, v.Socks5 = socksLinks(host, p.SocksPort, p.User, p.Pass)
+		if h, ok := s.health[p.ID]; ok {
+			hh := h
+			v.Health = &hh
+		}
 		out = append(out, v)
 	}
-	return s.cfg.PublicHost, out
+	return s.cfg.PublicHost, s.poolView(host), out
 }

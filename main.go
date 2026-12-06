@@ -56,6 +56,7 @@ func main() {
 		fmt.Printf("\n=====================================\n Panel login  user: admin   pass: %s\n (change it in the panel settings)\n=====================================\n\n", pass)
 	}
 	st.StartAll()
+	go st.RunChecker()
 
 	addr := net.JoinHostPort(*listen, strconv.Itoa(*port))
 	log.Printf("panel listening on http://%s", addr)

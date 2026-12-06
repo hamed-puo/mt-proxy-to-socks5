@@ -72,6 +72,26 @@ button:disabled{opacity:.5;cursor:wait}
     <div class="row" style="margin-top:10px"><button onclick="changePass()">تغییر رمز پنل</button></div>
   </div>
 
+  <div class="card" id="poolCard">
+    <div class="row" style="justify-content:space-between">
+      <div class="row"><h2 style="margin:0">SOCKS5 اصلی (انتخاب خودکار)</h2><span id="poolState"></span></div>
+      <button class="ghost" onclick="checkNow(this)">تست همین الان</button>
+    </div>
+    <p class="muted" style="margin:6px 0 12px">یک SOCKS5 ثابت. سرور هر چند ثانیه یک‌بار همهٔ کانفیگ‌های فعال را پینگ می‌کند و هر اتصال جدید را از کانفیگی می‌فرستد که کمترین پینگ را دارد. اگر آن کانفیگ قطع شود، خودکار سراغ بعدی می‌رود.</p>
+    <div class="grid">
+      <div><label>پورت</label><input id="pp" type="number" min="1" max="65535" placeholder="مثلاً 1080"></div>
+      <div><label>یوزرنیم (خالی = تصادفی)</label><input id="pu"></div>
+      <div><label>پسورد (خالی = تصادفی)</label><input id="pw"></div>
+      <div><label>فاصلهٔ تست (ثانیه)</label><input id="pi" type="number" min="10" placeholder="60"></div>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <button onclick="savePool(true)">ذخیره و روشن</button>
+      <button class="ghost" onclick="savePool(false)">خاموش</button>
+      <span class="err" id="perr"></span>
+    </div>
+    <div id="poolInfo"></div>
+  </div>
+
   <div class="card">
     <h2 id="formTitle">افزودن کانفیگ MTProto</h2>
     <div class="grid">
@@ -128,8 +148,36 @@ async function load(){
   if (document.activeElement !== $('ph')) $('ph').value = state.public_host;
   $('ph').placeholder = state.detected_host;
   $('phHint').textContent = state.public_host ? '' : 'خالی است؛ فعلاً از «'+state.detected_host+'» استفاده می‌شود';
+  renderPool();
   render();
 }
+
+let poolLoaded = false;
+function renderPool(){
+  const p = state.pool;
+  if (!poolLoaded || !['pp','pu','pw','pi'].includes(document.activeElement.id)) {
+    $('pp').value = p.port || ''; $('pu').value = p.user || ''; $('pw').value = p.pass || ''; $('pi').value = p.interval || 60; poolLoaded = true;
+  }
+  $('poolState').innerHTML = !p.enabled ? '<span class="pill off">خاموش</span>' : p.running ? '<span class="pill ok">فعال</span>' : '<span class="pill bad">خطا</span>';
+  if (!p.enabled || !p.port){ $('poolInfo').innerHTML = p.error ? `<div class="err">${esc(p.error)}</div>` : ''; return; }
+  const healthy = state.proxies.filter(x => x.enabled && x.health && x.health.ok).length;
+  const total = state.proxies.filter(x => x.enabled).length;
+  $('poolInfo').innerHTML = `
+    <div class="stats"><span>بهترین الان: <b>${p.best ? esc(p.best)+' ('+p.best_ms+'ms)' : '—'}</b></span>
+      <span>سالم: <b>${healthy} از ${total}</b></span>
+      <span>آخرین استفاده: <b>${esc(p.last_used||'—')}</b></span>
+      <span>اتصال فعال: <b>${p.active}</b></span><span>کل اتصال‌ها: <b>${p.total}</b></span>
+      <span>↑ <b>${fmtBytes(p.bytes_up)}</b></span><span>↓ <b>${fmtBytes(p.bytes_dn)}</b></span></div>
+    ${linkRow('تلگرام', p.tme_link)}${linkRow('tg://', p.tg_link)}${linkRow('socks5', p.socks5)}
+    ${p.error ? `<div class="err">${esc(p.error)}</div>` : ''}`;
+}
+async function savePool(on){
+  $('perr').textContent='';
+  try { await api('POST','/api/pool',{enabled:on, port:parseInt($('pp').value)||0, user:$('pu').value.trim(), pass:$('pw').value.trim(), interval:parseInt($('pi').value)||60});
+        toast(on?'روشن شد':'خاموش شد'); poolLoaded=false; load(); }
+  catch(e){ $('perr').textContent = e.message; }
+}
+async function checkNow(b){ b.disabled=true; try { await api('POST','/api/check',{}); toast('تست شروع شد'); setTimeout(load, 4000); setTimeout(load, 12000); } catch(e){ toast(e.message); } setTimeout(()=>b.disabled=false, 4000); }
 
 function linkRow(label, val){
   return `<div class="link"><span>${label}</span><code>${esc(val)}</code><button class="ghost" data-copy="${esc(val)}">کپی</button></div>`;
@@ -139,10 +187,13 @@ function render(){
   const L = $('list');
   if (!state.proxies.length){ L.innerHTML = '<div class="card muted">هنوز کانفیگی اضافه نشده.</div>'; return; }
   L.innerHTML = state.proxies.map(p => {
+    const h = p.health;
+    const ping = !p.enabled ? '' : !h ? '<span class="pill off">در انتظار تست</span>'
+      : h.ok ? `<span class="pill ok">پینگ ${h.ms}ms</span>` : '<span class="pill bad">قطع</span>';
     const st = !p.enabled ? '<span class="pill off">غیرفعال</span>' : p.running ? '<span class="pill ok">فعال</span>' : '<span class="pill bad">خطا</span>';
     return `<div class="card">
       <div class="row" style="justify-content:space-between">
-        <div class="row"><b>${esc(p.name)}</b>${st}<span class="muted" style="direction:ltr">${esc(p.server)}:${p.port} · ${esc(p.mode)}${p.out_ip?' · out '+esc(p.out_ip):''}</span></div>
+        <div class="row"><b>${esc(p.name)}</b>${st}${ping}<span class="muted" style="direction:ltr">${esc(p.server)}:${p.port} · ${esc(p.mode)}${p.out_ip?' · out '+esc(p.out_ip):''}</span></div>
         <div class="row">
           <button class="ghost" data-act="test" data-id="${p.id}">تست</button>
           <button class="ghost" data-act="edit" data-id="${p.id}">ویرایش</button>
@@ -156,6 +207,7 @@ function render(){
       ${linkRow('tg://', p.tg_link)}
       ${linkRow('socks5', p.socks5)}
       <div class="muted" id="t_${p.id}">${tests[p.id]||''}</div>
+      ${h && !h.ok ? `<div class="err">تست خودکار: ${esc(h.err)}</div>` : ''}
       ${p.error ? `<div class="err">${esc(p.error)}</div>` : ''}
     </div>`;
   }).join('');

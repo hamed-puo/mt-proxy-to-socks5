@@ -114,8 +114,8 @@ func (pn *Panel) Handler() http.Handler {
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	})
 	api.HandleFunc("GET /api/state", func(w http.ResponseWriter, r *http.Request) {
-		ph, list := pn.st.View(reqHost(r))
-		writeJSON(w, 200, map[string]any{"public_host": ph, "detected_host": reqHost(r), "proxies": list})
+		ph, pool, list := pn.st.View(reqHost(r))
+		writeJSON(w, 200, map[string]any{"public_host": ph, "detected_host": reqHost(r), "pool": pool, "proxies": list})
 	})
 	api.HandleFunc("POST /api/proxies", func(w http.ResponseWriter, r *http.Request) {
 		var in ProxyInput
@@ -168,6 +168,19 @@ func (pn *Panel) Handler() http.Handler {
 			return
 		}
 		writeJSON(w, 200, map[string]any{"ok": true, "ms": d.Milliseconds()})
+	})
+	api.HandleFunc("POST /api/pool", func(w http.ResponseWriter, r *http.Request) {
+		var in PoolCfg
+		json.NewDecoder(r.Body).Decode(&in)
+		if err := pn.st.SetPool(in, pn.port); err != nil {
+			jerr(w, 400, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]bool{"ok": true})
+	})
+	api.HandleFunc("POST /api/check", func(w http.ResponseWriter, r *http.Request) {
+		pn.st.TriggerCheck()
+		writeJSON(w, 200, map[string]bool{"ok": true})
 	})
 	api.HandleFunc("POST /api/settings", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
