@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MT → SOCKS5</title>
+<style>
+:root{--bg:#0f1420;--card:#171e2e;--line:#26304a;--text:#e6e9f2;--muted:#8d97b0;--acc:#3d8bfd;--ok:#2fbf71;--bad:#ef5350;--warn:#f0ad4e}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.6 Tahoma,"Vazirmatn",system-ui,sans-serif}
+.wrap{max-width:980px;margin:0 auto;padding:20px 16px}
+h1{font-size:20px;margin:0}
+header{display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;gap:8px;flex-wrap:wrap}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}
+.card h2{font-size:15px;margin:0 0 12px}
+label{display:block;color:var(--muted);font-size:12px;margin-bottom:4px}
+input{width:100%;background:#0c111b;border:1px solid var(--line);color:var(--text);border-radius:8px;padding:9px 10px;font:inherit;direction:ltr;text-align:left}
+input:focus{outline:none;border-color:var(--acc)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px}
+.full{grid-column:1/-1}
+button{background:var(--acc);color:#fff;border:0;border-radius:8px;padding:8px 14px;font:inherit;cursor:pointer}
+button.ghost{background:transparent;border:1px solid var(--line);color:var(--text)}
+button.red{background:var(--bad)}
+button:disabled{opacity:.5;cursor:wait}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.muted{color:var(--muted);font-size:12px}
+.pill{display:inline-block;padding:1px 9px;border-radius:99px;font-size:12px;border:1px solid var(--line)}
+.pill.ok{color:var(--ok);border-color:var(--ok)}.pill.off{color:var(--muted)}.pill.bad{color:var(--bad);border-color:var(--bad)}
+.link{display:flex;gap:6px;align-items:center;margin-top:6px}
+.link code{flex:1;min-width:0;background:#0c111b;border:1px solid var(--line);border-radius:8px;padding:7px 9px;direction:ltr;text-align:left;overflow-x:auto;white-space:nowrap;font-size:12.5px}
+.link span{width:64px;color:var(--muted);font-size:12px;flex-shrink:0}
+.stats{display:flex;gap:16px;flex-wrap:wrap;margin:8px 0;color:var(--muted);font-size:12px}
+.stats b{color:var(--text)}
+.err{color:var(--bad);font-size:12px;direction:ltr;text-align:left;word-break:break-all}
+.note{border-right:3px solid var(--warn);padding:8px 12px;background:#1d1a12;border-radius:6px;font-size:12.5px;color:#e8d9b5}
+#toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#000c;padding:8px 16px;border-radius:8px;display:none}
+.login{max-width:340px;margin:12vh auto}
+.hidden{display:none}
+</style>
+</head>
+<body>
+<div id="toast"></div>
+
+<div class="wrap login hidden" id="loginView">
+  <div class="card">
+    <h2>ورود به پنل</h2>
+    <label>نام کاربری</label><input id="lu" value="admin">
+    <label style="margin-top:8px">رمز عبور</label><input id="lp" type="password">
+    <div class="row" style="margin-top:12px"><button onclick="login()">ورود</button><span class="err" id="lerr"></span></div>
+  </div>
+</div>
+
+<div class="wrap hidden" id="mainView">
+  <header>
+    <h1>MTProxy → SOCKS5</h1>
+    <div class="row"><button class="ghost" onclick="toggleSettings()">تنظیمات</button><button class="ghost" onclick="logout()">خروج</button></div>
+  </header>
+
+  <div class="card hidden" id="settings">
+    <h2>تنظیمات</h2>
+    <div class="grid">
+      <div class="full"><label>آدرس عمومی سرور (IP یا دامنه‌ای که در لینک SOCKS5 قرار می‌گیرد)</label>
+        <input id="ph" placeholder=""></div>
+    </div>
+    <div class="row" style="margin-top:10px"><button onclick="saveHost()">ذخیره آدرس</button><span class="muted" id="phHint"></span></div>
+    <hr style="border:0;border-top:1px solid var(--line);margin:16px 0">
+    <div class="grid">
+      <div><label>نام کاربری جدید پنل</label><input id="au" placeholder="admin"></div>
+      <div><label>رمز فعلی</label><input id="ao" type="password"></div>
+      <div><label>رمز جدید</label><input id="an" type="password"></div>
+    </div>
+    <div class="row" style="margin-top:10px"><button onclick="changePass()">تغییر رمز پنل</button></div>
+  </div>
+
+  <div class="card">
+    <h2 id="formTitle">افزودن کانفیگ MTProto</h2>
+    <div class="grid">
+      <div class="full"><label>لینک پروکسی MTProto</label>
+        <input id="fl" placeholder="https://t.me/proxy?server=...&port=...&secret=..."></div>
+      <div><label>نام (اختیاری)</label><input id="fn"></div>
+      <div><label>پورت SOCKS5 (خالی = خودکار)</label><input id="fp" type="number" min="1" max="65535"></div>
+      <div><label>یوزرنیم SOCKS5 (خالی = تصادفی)</label><input id="fu"></div>
+      <div><label>پسورد SOCKS5 (خالی = تصادفی)</label><input id="fw"></div>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <button id="saveBtn" onclick="saveProxy()">ساخت SOCKS5</button>
+      <button class="ghost hidden" id="cancelBtn" onclick="resetForm()">انصراف</button>
+      <span class="err" id="ferr"></span>
+    </div>
+    <div class="note" style="margin-top:12px">این SOCKS5 فقط برای خود تلگرام کار می‌کند (پیام، عکس، فایل). مرورگر، اپ‌های دیگر و تماس صوتی/تصویری از آن رد نمی‌شوند، چون پروکسی MTProto فقط ترافیک تلگرام را جابه‌جا می‌کند.</div>
+  </div>
+
+  <div id="list"></div>
+</div>
+
+<script>
+let state = null, editing = null; const tests = {};
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function toast(t){ const e=$('toast'); e.textContent=t; e.style.display='block'; clearTimeout(e._t); e._t=setTimeout(()=>e.style.display='none',2200); }
+
+async function api(method, path, body){
+  const r = await fetch(path, {method, headers:{'Content-Type':'application/json'}, body: body ? JSON.stringify(body) : undefined});
+  let j = {}; try { j = await r.json(); } catch(e){}
+  if (r.status === 401 && path !== '/api/login') { show(false); throw new Error('login'); }
+  if (!r.ok) throw new Error(j.error || ('HTTP '+r.status));
+  return j;
+}
+
+function show(main){ $('mainView').classList.toggle('hidden', !main); $('loginView').classList.toggle('hidden', main); }
+
+async function login(){
+  $('lerr').textContent='';
+  try { await api('POST','/api/login',{user:$('lu').value, pass:$('lp').value}); show(true); load(); }
+  catch(e){ $('lerr').textContent = e.message; }
+}
+$('lp').addEventListener('keydown', e => { if (e.key==='Enter') login(); });
+
+async function logout(){ await api('POST','/api/logout',{}); show(false); }
+
+function fmtBytes(n){ const u=['B','KB','MB','GB','TB']; let i=0; while(n>=1024&&i<4){n/=1024;i++} return n.toFixed(i?1:0)+' '+u[i]; }
+
+async function load(){
+  try { state = await api('GET','/api/state'); } catch(e){ return; }
+  show(true);
+  if (document.activeElement !== $('ph')) $('ph').value = state.public_host;
+  $('ph').placeholder = state.detected_host;
+  $('phHint').textContent = state.public_host ? '' : 'خالی است؛ فعلاً از «'+state.detected_host+'» استفاده می‌شود';
+  render();
+}
+
+function linkRow(label, val){
+  return `<div class="link"><span>${label}</span><code>${esc(val)}</code><button class="ghost" data-copy="${esc(val)}">کپی</button></div>`;
+}
+
+function render(){
+  const L = $('list');
+  if (!state.proxies.length){ L.innerHTML = '<div class="card muted">هنوز کانفیگی اضافه نشده.</div>'; return; }
+  L.innerHTML = state.proxies.map(p => {
+    const st = !p.enabled ? '<span class="pill off">غیرفعال</span>' : p.running ? '<span class="pill ok">فعال</span>' : '<span class="pill bad">خطا</span>';
+    return `<div class="card">
+      <div class="row" style="justify-content:space-between">
+        <div class="row"><b>${esc(p.name)}</b>${st}<span class="muted" style="direction:ltr">${esc(p.server)}:${p.port} · ${esc(p.mode)}</span></div>
+        <div class="row">
+          <button class="ghost" data-act="test" data-id="${p.id}">تست</button>
+          <button class="ghost" data-act="edit" data-id="${p.id}">ویرایش</button>
+          <button class="ghost" data-act="toggle" data-id="${p.id}">${p.enabled?'غیرفعال‌سازی':'فعال‌سازی'}</button>
+          <button class="red" data-act="del" data-id="${p.id}">حذف</button>
+        </div>
+      </div>
+      <div class="stats"><span>پورت: <b>${p.socks_port}</b></span><span>یوزر: <b style="direction:ltr">${esc(p.user)}</b></span><span>پسورد: <b style="direction:ltr">${esc(p.pass)}</b></span>
+        <span>اتصال فعال: <b>${p.active}</b></span><span>کل اتصال‌ها: <b>${p.total}</b></span><span>↑ <b>${fmtBytes(p.bytes_up)}</b></span><span>↓ <b>${fmtBytes(p.bytes_dn)}</b></span></div>
+      ${linkRow('تلگرام', p.tme_link)}
+      ${linkRow('tg://', p.tg_link)}
+      ${linkRow('socks5', p.socks5)}
+      <div class="muted" id="t_${p.id}">${tests[p.id]||''}</div>
+      ${p.error ? `<div class="err">${esc(p.error)}</div>` : ''}
+    </div>`;
+  }).join('');
+}
+
+$('list').addEventListener('click', async e => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.dataset.copy !== undefined){ navigator.clipboard.writeText(b.dataset.copy).then(()=>toast('کپی شد'), ()=>toast('کپی نشد')); return; }
+  const id = b.dataset.id, act = b.dataset.act, p = state.proxies.find(x=>x.id===id);
+  try {
+    if (act==='del'){ if (!confirm('حذف «'+p.name+'»؟')) return; await api('DELETE','/api/proxies/'+id); }
+    if (act==='toggle') await api('POST','/api/proxies/'+id+'/toggle',{});
+    if (act==='edit'){ editing=id; $('fl').value=p.link; $('fn').value=p.name; $('fp').value=p.socks_port; $('fu').value=p.user; $('fw').value=p.pass;
+      $('formTitle').textContent='ویرایش «'+p.name+'»'; $('saveBtn').textContent='ذخیره'; $('cancelBtn').classList.remove('hidden'); window.scrollTo({top:0,behavior:'smooth'}); return; }
+    if (act==='test'){ const t=$('t_'+id); b.disabled=true; t.textContent='در حال تست اتصال به تلگرام از طریق این SOCKS5…';
+      try { const r=await api('POST','/api/proxies/'+id+'/test',{}); tests[id]=t.innerHTML='<span style="color:var(--ok)">✓ تلگرام پاسخ داد ('+r.ms+'ms)</span>'; }
+      catch(err){ tests[id]=t.innerHTML='<span class="err">✗ '+esc(err.message)+'</span>'; }
+      b.disabled=false; return; }
+    load();
+  } catch(err){ toast(err.message); }
+});
+
+function resetForm(){ editing=null; ['fl','fn','fp','fu','fw'].forEach(i=>$(i).value=''); $('formTitle').textContent='افزودن کانفیگ MTProto'; $('saveBtn').textContent='ساخت SOCKS5'; $('cancelBtn').classList.add('hidden'); $('ferr').textContent=''; }
+
+async function saveProxy(){
+  $('ferr').textContent='';
+  const body = {link:$('fl').value.trim(), name:$('fn').value.trim(), socks_port:parseInt($('fp').value)||0, user:$('fu').value.trim(), pass:$('fw').value};
+  if (!body.link){ $('ferr').textContent='لینک را وارد کنید'; return; }
+  try { await api(editing?'PUT':'POST', editing?'/api/proxies/'+editing:'/api/proxies', body); toast(editing?'ذخیره شد':'ساخته شد'); resetForm(); load(); }
+  catch(e){ $('ferr').textContent=e.message; }
+}
+
+function toggleSettings(){ $('settings').classList.toggle('hidden'); }
+async function saveHost(){ try { await api('POST','/api/settings',{public_host:$('ph').value.trim()}); toast('ذخیره شد'); load(); } catch(e){ toast(e.message); } }
+async function changePass(){
+  try { await api('POST','/api/password',{user:$('au').value.trim(), old:$('ao').value, new:$('an').value}); toast('رمز تغییر کرد'); ['au','ao','an'].forEach(i=>$(i).value=''); }
+  catch(e){ toast(e.message); }
+}
+
+load();
+setInterval(()=>{ if (!$('mainView').classList.contains('hidden')) load(); }, 5000);
+</script>
+</body>
+</html>

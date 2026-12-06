@@ -1,0 +1,348 @@
+package main
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type Proxy struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Link      string `json:"link"`
+	Server    string `json:"server"`
+	Port      int    `json:"port"`
+	Secret    string `json:"secret"`
+	SocksPort int    `json:"socks_port"`
+	User      string `json:"user"`
+	Pass      string `json:"pass"`
+	Enabled   bool   `json:"enabled"`
+	Created   int64  `json:"created"`
+}
+
+type Config struct {
+	AdminUser  string   `json:"admin_user"`
+	AdminSalt  string   `json:"admin_salt"`
+	AdminHash  string   `json:"admin_hash"`
+	PublicHost string   `json:"public_host"`
+	SocksBind  string   `json:"socks_bind"`
+	Proxies    []*Proxy `json:"proxies"`
+}
+
+type Store struct {
+	path    string
+	mu      sync.Mutex
+	cfg     Config
+	runners map[string]*Runner
+	errs    map[string]string
+}
+
+func randHex(n int) string {
+	b := make([]byte, n)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func randToken(n int) string {
+	const al = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	b := make([]byte, n)
+	rand.Read(b)
+	for i := range b {
+		b[i] = al[int(b[i])%len(al)]
+	}
+	return string(b)
+}
+
+func hashPass(salt, pass string) string {
+	h := sha256.Sum256([]byte(salt + ":" + pass))
+	return hex.EncodeToString(h[:])
+}
+
+func OpenStore(path string) (*Store, error) {
+	s := &Store{path: path, runners: map[string]*Runner{}, errs: map[string]string{}}
+	b, err := os.ReadFile(path)
+	if err == nil {
+		if err := json.Unmarshal(b, &s.cfg); err != nil {
+			return nil, fmt.Errorf("config %s: %w", path, err)
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	if s.cfg.SocksBind == "" {
+		s.cfg.SocksBind = "0.0.0.0"
+	}
+	return s, nil
+}
+
+func (s *Store) saveLocked() error {
+	os.MkdirAll(filepath.Dir(s.path), 0o700)
+	b, _ := json.MarshalIndent(s.cfg, "", "  ")
+	tmp := s.path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.path)
+}
+
+func (s *Store) SetAdmin(user, pass string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cfg.AdminUser = user
+	s.cfg.AdminSalt = randHex(16)
+	s.cfg.AdminHash = hashPass(s.cfg.AdminSalt, pass)
+	return s.saveLocked()
+}
+
+func (s *Store) HasAdmin() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg.AdminHash != ""
+}
+
+func (s *Store) CheckAdmin(user, pass string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return user == s.cfg.AdminUser && hashPass(s.cfg.AdminSalt, pass) == s.cfg.AdminHash
+}
+
+func (s *Store) startLocked(p *Proxy) {
+	if r := s.runners[p.ID]; r != nil {
+		r.Stop()
+		delete(s.runners, p.ID)
+	}
+	delete(s.errs, p.ID)
+	if !p.Enabled {
+		return
+	}
+	r, err := StartRunner(*p, s.cfg.SocksBind)
+	if err != nil {
+		s.errs[p.ID] = err.Error()
+		return
+	}
+	s.runners[p.ID] = r
+}
+
+func (s *Store) StartAll() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range s.cfg.Proxies {
+		s.startLocked(p)
+	}
+}
+
+func portFree(port int) bool {
+	ln, err := net.Listen("tcp", ":"+strconv.Itoa(port))
+	if err != nil {
+		return false
+	}
+	ln.Close()
+	return true
+}
+
+type ProxyInput struct {
+	Name      string `json:"name"`
+	Link      string `json:"link"`
+	SocksPort int    `json:"socks_port"`
+	User      string `json:"user"`
+	Pass      string `json:"pass"`
+}
+
+func (s *Store) validate(in *ProxyInput, selfID string, panelPort int) (*Proxy, error) {
+	server, port, secret, err := ParseProxyLink(in.Link)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := ParseSecret(secret); err != nil {
+		return nil, err
+	}
+	if len(in.User) > 255 || len(in.Pass) > 255 {
+		return nil, errors.New("username/password too long")
+	}
+	if in.User == "" {
+		in.User = "u" + randToken(7)
+	}
+	if in.Pass == "" {
+		in.Pass = randToken(14)
+	}
+	used := map[int]bool{panelPort: true}
+	for _, p := range s.cfg.Proxies {
+		if p.ID != selfID {
+			used[p.SocksPort] = true
+		}
+	}
+	if in.SocksPort == 0 {
+		for i := 0; i < 200; i++ {
+			b := make([]byte, 2)
+			rand.Read(b)
+			cand := 20000 + (int(b[0])<<8|int(b[1]))%40000
+			if !used[cand] && portFree(cand) {
+				in.SocksPort = cand
+				break
+			}
+		}
+		if in.SocksPort == 0 {
+			return nil, errors.New("no free port found")
+		}
+	}
+	if in.SocksPort < 1 || in.SocksPort > 65535 {
+		return nil, errors.New("invalid SOCKS port")
+	}
+	if used[in.SocksPort] {
+		return nil, fmt.Errorf("port %d is already used by the panel or another proxy", in.SocksPort)
+	}
+	if in.Name == "" {
+		in.Name = server
+	}
+	return &Proxy{Name: in.Name, Link: in.Link, Server: server, Port: port, Secret: secret,
+		SocksPort: in.SocksPort, User: in.User, Pass: in.Pass, Enabled: true}, nil
+}
+
+func (s *Store) Add(in ProxyInput, panelPort int) (*Proxy, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, err := s.validate(&in, "", panelPort)
+	if err != nil {
+		return nil, err
+	}
+	if !portFree(p.SocksPort) {
+		return nil, fmt.Errorf("port %d is busy on this server", p.SocksPort)
+	}
+	p.ID = randHex(6)
+	p.Created = time.Now().Unix()
+	s.cfg.Proxies = append(s.cfg.Proxies, p)
+	s.startLocked(p)
+	return p, s.saveLocked()
+}
+
+func (s *Store) Update(id string, in ProxyInput, panelPort int) (*Proxy, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old := s.find(id)
+	if old == nil {
+		return nil, errors.New("not found")
+	}
+	p, err := s.validate(&in, id, panelPort)
+	if err != nil {
+		return nil, err
+	}
+	if p.SocksPort != old.SocksPort && !portFree(p.SocksPort) {
+		return nil, fmt.Errorf("port %d is busy on this server", p.SocksPort)
+	}
+	p.ID, p.Created, p.Enabled = old.ID, old.Created, old.Enabled
+	*old = *p
+	s.startLocked(old)
+	return old, s.saveLocked()
+}
+
+func (s *Store) find(id string) *Proxy {
+	for _, p := range s.cfg.Proxies {
+		if p.ID == id {
+			return p
+		}
+	}
+	return nil
+}
+
+func (s *Store) Get(id string) (Proxy, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.find(id)
+	if p == nil {
+		return Proxy{}, false
+	}
+	return *p, true
+}
+
+func (s *Store) Delete(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, p := range s.cfg.Proxies {
+		if p.ID == id {
+			p.Enabled = false
+			s.startLocked(p)
+			s.cfg.Proxies = append(s.cfg.Proxies[:i], s.cfg.Proxies[i+1:]...)
+			return s.saveLocked()
+		}
+	}
+	return errors.New("not found")
+}
+
+func (s *Store) Toggle(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.find(id)
+	if p == nil {
+		return errors.New("not found")
+	}
+	p.Enabled = !p.Enabled
+	s.startLocked(p)
+	return s.saveLocked()
+}
+
+func (s *Store) SetPublicHost(h string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cfg.PublicHost = h
+	return s.saveLocked()
+}
+
+type ProxyView struct {
+	Proxy
+	Mode     string `json:"mode"`
+	Running  bool   `json:"running"`
+	Error    string `json:"error"`
+	Active   int64  `json:"active"`
+	Total    int64  `json:"total"`
+	BytesUp  int64  `json:"bytes_up"`
+	BytesDn  int64  `json:"bytes_dn"`
+	TmeLink  string `json:"tme_link"`
+	TgLink   string `json:"tg_link"`
+	Socks5   string `json:"socks5"`
+	HostUsed string `json:"host_used"`
+}
+
+func (s *Store) View(fallbackHost string) (string, []ProxyView) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	host := s.cfg.PublicHost
+	if host == "" {
+		host = fallbackHost
+	}
+	out := []ProxyView{}
+	for _, p := range s.cfg.Proxies {
+		v := ProxyView{Proxy: *p, HostUsed: host}
+		if sec, err := ParseSecret(p.Secret); err == nil {
+			v.Mode = sec.ModeName()
+		}
+		if r := s.runners[p.ID]; r != nil {
+			v.Running = true
+			v.Active = atomic.LoadInt64(&r.stats.Active)
+			v.Total = atomic.LoadInt64(&r.stats.Total)
+			v.BytesUp = atomic.LoadInt64(&r.stats.BytesUp)
+			v.BytesDn = atomic.LoadInt64(&r.stats.BytesDn)
+			v.Error, _ = r.stats.LastErr.Load().(string)
+		}
+		if e := s.errs[p.ID]; e != "" {
+			v.Error = e
+		}
+		qe := func(x string) string { return strings.ReplaceAll(url.QueryEscape(x), "+", "%20") }
+		q := "server=" + qe(host) + "&port=" + strconv.Itoa(p.SocksPort) + "&user=" + qe(p.User) + "&pass=" + qe(p.Pass)
+		v.TmeLink = "https://t.me/socks?" + q
+		v.TgLink = "tg://socks?" + q
+		v.Socks5 = "socks5://" + url.UserPassword(p.User, p.Pass).String() + "@" + net.JoinHostPort(host, strconv.Itoa(p.SocksPort))
+		out = append(out, v)
+	}
+	return s.cfg.PublicHost, out
+}

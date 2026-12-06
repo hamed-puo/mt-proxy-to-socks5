@@ -1,0 +1,20 @@
+[Unit]
+Description=MTProxy to SOCKS5 panel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=mtsocks
+Group=mtsocks
+ExecStart=/opt/mtsocks/mtsocks -port 54655 -data /var/lib/mtsocks/config.json
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/mtsocks
+
+[Install]
+WantedBy=multi-user.target

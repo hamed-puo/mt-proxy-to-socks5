@@ -1,0 +1,404 @@
+package main
+
+// SOCKS5 front-end that only carries Telegram traffic: every CONNECT is
+// relayed through the configured MTProxy, whatever target the client asked for.
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type Stats struct {
+	Active  int64
+	Total   int64
+	BytesUp int64
+	BytesDn int64
+	LastErr atomic.Value // string
+}
+
+type Runner struct {
+	p     Proxy
+	sec   *Secret
+	ln    net.Listener
+	stats *Stats
+	mu    sync.Mutex
+	conns map[net.Conn]struct{}
+}
+
+// dcByIP is the fallback when the client's handshake carries no DC id.
+func dcByIP(host string) int16 {
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return 2
+	}
+	if v4 := ip.To4(); v4 != nil {
+		switch {
+		case v4[0] == 149 && v4[1] == 154 && v4[2] == 175:
+			if v4[3] == 100 || v4[3] == 102 {
+				return 3
+			}
+			return 1
+		case v4[0] == 149 && v4[1] == 154 && v4[2] == 167:
+			if v4[3] == 91 || v4[3] == 92 {
+				return 4
+			}
+			return 2
+		case v4[0] == 149 && v4[1] == 154 && v4[2] == 164:
+			return 4
+		case v4[0] == 91 && v4[1] == 108 && v4[2] == 56:
+			return 5
+		case v4[0] == 91 && v4[1] == 108 && v4[2] == 4:
+			return 4
+		}
+		return 2
+	}
+	s := ip.String()
+	switch {
+	case strings.HasPrefix(s, "2001:b28:f23d:f001"):
+		return 1
+	case strings.HasPrefix(s, "2001:67c:4e8:f002"):
+		return 2
+	case strings.HasPrefix(s, "2001:b28:f23d:f003"):
+		return 3
+	case strings.HasPrefix(s, "2001:67c:4e8:f004"):
+		return 4
+	case strings.HasPrefix(s, "2001:b28:f23f:f005"):
+		return 5
+	}
+	return 2
+}
+
+func StartRunner(p Proxy, bind string) (*Runner, error) {
+	sec, err := ParseSecret(p.Secret)
+	if err != nil {
+		return nil, err
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort(bind, strconv.Itoa(p.SocksPort)))
+	if err != nil {
+		return nil, err
+	}
+	r := &Runner{p: p, sec: sec, ln: ln, stats: &Stats{}, conns: map[net.Conn]struct{}{}}
+	r.stats.LastErr.Store("")
+	go r.serve()
+	return r, nil
+}
+
+func (r *Runner) Stop() {
+	r.ln.Close()
+	r.mu.Lock()
+	for c := range r.conns {
+		c.Close()
+	}
+	r.mu.Unlock()
+}
+
+func (r *Runner) serve() {
+	for {
+		c, err := r.ln.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		go r.handle(c)
+	}
+}
+
+func (r *Runner) track(c net.Conn, add bool) {
+	r.mu.Lock()
+	if add {
+		r.conns[c] = struct{}{}
+	} else {
+		delete(r.conns, c)
+	}
+	r.mu.Unlock()
+}
+
+func (r *Runner) fail(format string, a ...any) {
+	msg := fmt.Sprintf(format, a...)
+	r.stats.LastErr.Store(time.Now().Format("15:04:05") + " " + msg)
+	log.Printf("[%s] %s", r.p.Name, msg)
+}
+
+func (r *Runner) handle(c net.Conn) {
+	r.track(c, true)
+	defer func() { r.track(c, false); c.Close() }()
+	atomic.AddInt64(&r.stats.Total, 1)
+	atomic.AddInt64(&r.stats.Active, 1)
+	defer atomic.AddInt64(&r.stats.Active, -1)
+
+	c.SetDeadline(time.Now().Add(20 * time.Second))
+	host, err := r.socksHandshake(c)
+	if err != nil {
+		return
+	}
+
+	// sniff the client's MTProto transport
+	first := make([]byte, 1)
+	if _, err := io.ReadFull(c, first); err != nil {
+		return
+	}
+	var tag []byte
+	var dc int16
+	var client io.ReadWriter = c
+	if first[0] == 0xef {
+		tag = tagAbridged
+	} else {
+		rest := make([]byte, 3)
+		if _, err := io.ReadFull(c, rest); err != nil {
+			return
+		}
+		head := append(first, rest...)
+		if bytes.Equal(head, tagIntermediate) || bytes.Equal(head, tagPadded) {
+			tag = head
+		} else {
+			init := make([]byte, 64)
+			copy(init, head)
+			if _, err := io.ReadFull(c, init[4:]); err != nil {
+				return
+			}
+			fromClient, toClient := deriveObf(init, nil)
+			plain := make([]byte, 64)
+			fromClient.XORKeyStream(plain, init)
+			tag = append([]byte{}, plain[56:60]...)
+			if !bytes.Equal(tag, tagAbridged) && !bytes.Equal(tag, tagIntermediate) && !bytes.Equal(tag, tagPadded) {
+				r.fail("client is not a Telegram app (unknown handshake from %s)", c.RemoteAddr())
+				return
+			}
+			dc = int16(binary.LittleEndian.Uint16(plain[60:62]))
+			client = &obfConn{rw: c, enc: toClient, dec: fromClient}
+		}
+	}
+	if dc == 0 {
+		dc = dcByIP(host)
+	}
+
+	upTag := tag
+	if (r.sec.Mode == ModeDD || r.sec.Mode == ModeTLS) && !bytes.Equal(tag, tagPadded) {
+		upTag = tagPadded
+	}
+	up, upConn, err := DialMTProxy(r.p.Server, r.p.Port, r.sec, upTag, dc, 15*time.Second)
+	if err != nil {
+		r.fail("MTProxy %s:%d unreachable: %v", r.p.Server, r.p.Port, err)
+		return
+	}
+	r.track(upConn, true)
+	defer func() { r.track(upConn, false); upConn.Close() }()
+	c.SetDeadline(time.Time{})
+
+	done := make(chan struct{}, 2)
+	if bytes.Equal(tag, upTag) {
+		go func() { io.Copy(&countW{up, &r.stats.BytesUp}, client); done <- struct{}{} }()
+		go func() { io.Copy(&countW{client, &r.stats.BytesDn}, up); done <- struct{}{} }()
+	} else {
+		go func() {
+			for {
+				d, qa, err := readFrame(client, tag)
+				if err != nil {
+					break
+				}
+				if qa {
+					continue
+				}
+				if writeFrame(up, upTag, d) != nil {
+					break
+				}
+				atomic.AddInt64(&r.stats.BytesUp, int64(len(d)))
+			}
+			done <- struct{}{}
+		}()
+		go func() {
+			for {
+				d, qa, err := readFrame(up, upTag)
+				if err != nil {
+					break
+				}
+				if qa {
+					continue
+				}
+				d = stripPadding(d)
+				if writeFrame(client, tag, d) != nil {
+					break
+				}
+				atomic.AddInt64(&r.stats.BytesDn, int64(len(d)))
+			}
+			done <- struct{}{}
+		}()
+	}
+	<-done
+}
+
+// socksHandshake performs RFC1928 + RFC1929 and returns the requested host.
+func (r *Runner) socksHandshake(c net.Conn) (string, error) {
+	h := make([]byte, 2)
+	if _, err := io.ReadFull(c, h); err != nil || h[0] != 5 {
+		return "", errors.New("not socks5")
+	}
+	methods := make([]byte, h[1])
+	if _, err := io.ReadFull(c, methods); err != nil {
+		return "", err
+	}
+	if !bytes.Contains(methods, []byte{2}) {
+		c.Write([]byte{5, 0xff})
+		r.fail("client from %s did not offer username/password auth", c.RemoteAddr())
+		return "", errors.New("no auth")
+	}
+	c.Write([]byte{5, 2})
+	a := make([]byte, 2)
+	if _, err := io.ReadFull(c, a); err != nil {
+		return "", err
+	}
+	user := make([]byte, a[1])
+	if _, err := io.ReadFull(c, user); err != nil {
+		return "", err
+	}
+	pl := make([]byte, 1)
+	if _, err := io.ReadFull(c, pl); err != nil {
+		return "", err
+	}
+	pass := make([]byte, pl[0])
+	if _, err := io.ReadFull(c, pass); err != nil {
+		return "", err
+	}
+	okU := subtle.ConstantTimeCompare(user, []byte(r.p.User)) == 1
+	okP := subtle.ConstantTimeCompare(pass, []byte(r.p.Pass)) == 1
+	if !okU || !okP {
+		c.Write([]byte{1, 1})
+		r.fail("wrong username/password from %s", c.RemoteAddr())
+		return "", errors.New("auth failed")
+	}
+	c.Write([]byte{1, 0})
+
+	req := make([]byte, 4)
+	if _, err := io.ReadFull(c, req); err != nil {
+		return "", err
+	}
+	var host string
+	switch req[3] {
+	case 1:
+		b := make([]byte, 4)
+		io.ReadFull(c, b)
+		host = net.IP(b).String()
+	case 3:
+		l := make([]byte, 1)
+		io.ReadFull(c, l)
+		b := make([]byte, l[0])
+		io.ReadFull(c, b)
+		host = string(b)
+	case 4:
+		b := make([]byte, 16)
+		io.ReadFull(c, b)
+		host = net.IP(b).String()
+	default:
+		c.Write([]byte{5, 8, 0, 1, 0, 0, 0, 0, 0, 0})
+		return "", errors.New("bad atyp")
+	}
+	port := make([]byte, 2)
+	if _, err := io.ReadFull(c, port); err != nil {
+		return "", err
+	}
+	if req[1] != 1 { // only CONNECT
+		c.Write([]byte{5, 7, 0, 1, 0, 0, 0, 0, 0, 0})
+		return "", errors.New("unsupported command")
+	}
+	c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+	return host, nil
+}
+
+// ---------- end-to-end test client ----------
+
+// TestThroughSocks connects to the local SOCKS5 port like a Telegram app,
+// sends req_pq_multi and checks that a matching resPQ comes back.
+func TestThroughSocks(addr, user, pass string, obfuscated bool, tag []byte, dc int16) (time.Duration, error) {
+	start := time.Now()
+	c, err := net.DialTimeout("tcp", addr, 10*time.Second)
+	if err != nil {
+		return 0, err
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(25 * time.Second))
+	c.Write([]byte{5, 1, 2})
+	b := make([]byte, 2)
+	if _, err := io.ReadFull(c, b); err != nil || b[1] != 2 {
+		return 0, errors.New("socks: auth method rejected")
+	}
+	a := append([]byte{1, byte(len(user))}, user...)
+	a = append(append(a, byte(len(pass))), pass...)
+	c.Write(a)
+	if _, err := io.ReadFull(c, b); err != nil || b[1] != 0 {
+		return 0, errors.New("socks: username/password rejected")
+	}
+	dcIP := map[int16][]byte{1: {149, 154, 175, 50}, 2: {149, 154, 167, 51}, 3: {149, 154, 175, 100}, 4: {149, 154, 167, 91}, 5: {91, 108, 56, 130}}[dc]
+	c.Write(append(append([]byte{5, 1, 0, 1}, dcIP...), 0x01, 0xbb))
+	rep := make([]byte, 10)
+	if _, err := io.ReadFull(c, rep); err != nil || rep[1] != 0 {
+		return 0, errors.New("socks: CONNECT failed")
+	}
+
+	var rw io.ReadWriter = c
+	if obfuscated {
+		init := genInit(tag, dc)
+		enc, dec := deriveObf(init, nil)
+		e := make([]byte, 64)
+		enc.XORKeyStream(e, init)
+		copy(e[:56], init[:56])
+		c.Write(e)
+		rw = &obfConn{rw: c, enc: enc, dec: dec}
+	} else if bytes.Equal(tag, tagAbridged) {
+		c.Write([]byte{0xef})
+	} else {
+		c.Write(tag)
+	}
+
+	nonce := make([]byte, 16)
+	rand.Read(nonce)
+	msg := make([]byte, 20, 40)
+	binary.LittleEndian.PutUint64(msg[8:16], uint64(time.Now().Unix())<<32)
+	binary.LittleEndian.PutUint32(msg[16:20], 20)
+	msg = binary.LittleEndian.AppendUint32(msg, 0xbe7e8ef1)
+	msg = append(msg, nonce...)
+	if err := writeFrame(rw, tag, msg); err != nil {
+		return 0, err
+	}
+	for {
+		d, qa, err := readFrame(rw, tag)
+		if err != nil {
+			return 0, fmt.Errorf("no reply from Telegram through the MTProxy: %v", err)
+		}
+		if qa {
+			continue
+		}
+		if len(d) == 4 {
+			return 0, fmt.Errorf("Telegram returned error code %d", int32(binary.LittleEndian.Uint32(d)))
+		}
+		if len(d) < 40 || binary.LittleEndian.Uint32(d[20:24]) != 0x05162463 || !bytes.Equal(d[24:40], nonce) {
+			return 0, errors.New("unexpected reply (not resPQ)")
+		}
+		return time.Since(start), nil
+	}
+}
+
+type countW struct {
+	w io.Writer
+	n *int64
+}
+
+func (c *countW) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	atomic.AddInt64(c.n, int64(n))
+	return n, err
+}
