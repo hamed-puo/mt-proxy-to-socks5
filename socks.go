@@ -103,11 +103,11 @@ func startListener(name, user, pass, bind string, port int, pick func() []Proxy,
 }
 
 // dialBest tries the candidates in order and returns the first working upstream.
-func (r *Runner) dialBest(tag []byte, dc int16) (io.ReadWriter, net.Conn, []byte, error) {
+func (r *Runner) dialBest(tag []byte, dc int16) (io.ReadWriter, net.Conn, []byte, string, error) {
 	cands := r.pick()
 	if len(cands) == 0 {
-		r.fail("no usable MTProto config")
-		return nil, nil, nil, errors.New("no upstream")
+		r.fail("no usable MTProto config (all are down or none is ticked for this SOCKS5)")
+		return nil, nil, nil, "", errors.New("no upstream")
 	}
 	if len(cands) > 3 {
 		cands = cands[:3]
@@ -125,7 +125,7 @@ func (r *Runner) dialBest(tag []byte, dc int16) (io.ReadWriter, net.Conn, []byte
 		up, conn, err := DialMTProxy(p.Server, p.Port, sec, upTag, dc, p.OutIP, 10*time.Second)
 		if err == nil {
 			r.lastUsed.Store(p.Name)
-			return up, conn, upTag, nil
+			return up, conn, upTag, p.Name, nil
 		}
 		lastErr = err
 		from := ""
@@ -137,7 +137,7 @@ func (r *Runner) dialBest(tag []byte, dc int16) (io.ReadWriter, net.Conn, []byte
 			r.report(p.ID, err)
 		}
 	}
-	return nil, nil, nil, lastErr
+	return nil, nil, nil, "", lastErr
 }
 
 func (r *Runner) Stop() {
@@ -195,8 +195,10 @@ func (r *Runner) handle(c net.Conn) {
 	// sniff the client's MTProto transport
 	first := make([]byte, 1)
 	if _, err := io.ReadFull(c, first); err != nil {
+		log.Printf("[%s] %s target %s: client sent nothing after SOCKS5 connect (%v)", r.name, c.RemoteAddr(), host, err)
 		return
 	}
+	transport := "plain"
 	var tag []byte
 	var dc int16
 	var client io.ReadWriter = c
@@ -226,24 +228,37 @@ func (r *Runner) handle(c net.Conn) {
 			}
 			dc = int16(binary.LittleEndian.Uint16(plain[60:62]))
 			client = &obfConn{rw: c, enc: toClient, dec: fromClient}
+			transport = "obf"
 		}
 	}
+	dcSrc := "handshake"
 	if dc == 0 {
 		dc = dcByIP(host)
+		dcSrc = "ip"
 	}
 
-	up, upConn, upTag, err := r.dialBest(tag, dc)
+	start := time.Now()
+	up, upConn, upTag, via, err := r.dialBest(tag, dc)
 	if err != nil {
 		return
 	}
+	var nUp, nDn int64
+	closedBy := ""
+	var closeOnce sync.Once
+	setClosed := func(who string) { closeOnce.Do(func() { closedBy = who }) }
+	defer func() {
+		log.Printf("[%s] %s -> DC%d (%s, %s/%s, target %s) via %s: %v up=%d down=%d, closed by %s",
+			r.name, c.RemoteAddr(), dc, dcSrc, transport, tagName(tag), host, via,
+			time.Since(start).Round(time.Millisecond), atomic.LoadInt64(&nUp), atomic.LoadInt64(&nDn), closedBy)
+	}()
 	r.track(upConn, true)
 	defer func() { r.track(upConn, false); upConn.Close() }()
 	c.SetDeadline(time.Time{})
 
 	done := make(chan struct{}, 2)
 	if bytes.Equal(tag, upTag) {
-		go func() { io.Copy(&countW{up, &r.stats.BytesUp}, client); done <- struct{}{} }()
-		go func() { io.Copy(&countW{client, &r.stats.BytesDn}, up); done <- struct{}{} }()
+		go func() { io.Copy(&countW{up, &r.stats.BytesUp, &nUp}, client); setClosed("client"); done <- struct{}{} }()
+		go func() { io.Copy(&countW{client, &r.stats.BytesDn, &nDn}, up); setClosed("server"); done <- struct{}{} }()
 	} else {
 		go func() {
 			for {
@@ -258,7 +273,9 @@ func (r *Runner) handle(c net.Conn) {
 					break
 				}
 				atomic.AddInt64(&r.stats.BytesUp, int64(len(d)))
+				atomic.AddInt64(&nUp, int64(len(d)))
 			}
+			setClosed("client")
 			done <- struct{}{}
 		}()
 		go func() {
@@ -275,7 +292,9 @@ func (r *Runner) handle(c net.Conn) {
 					break
 				}
 				atomic.AddInt64(&r.stats.BytesDn, int64(len(d)))
+				atomic.AddInt64(&nDn, int64(len(d)))
 			}
+			setClosed("server")
 			done <- struct{}{}
 		}()
 	}
@@ -460,12 +479,25 @@ func ProbeMTProxy(p Proxy) (time.Duration, error) {
 }
 
 type countW struct {
-	w io.Writer
-	n *int64
+	w      io.Writer
+	n, own *int64
 }
 
 func (c *countW) Write(p []byte) (int, error) {
 	n, err := c.w.Write(p)
 	atomic.AddInt64(c.n, int64(n))
+	atomic.AddInt64(c.own, int64(n))
 	return n, err
+}
+
+func tagName(t []byte) string {
+	switch {
+	case bytes.Equal(t, tagAbridged):
+		return "abridged"
+	case bytes.Equal(t, tagIntermediate):
+		return "intermediate"
+	case bytes.Equal(t, tagPadded):
+		return "padded"
+	}
+	return "?"
 }
